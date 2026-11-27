@@ -76,6 +76,15 @@ impl<T: Copy + Default, const C: usize> TileGrid<T, C> {
         &mut Arc::make_mut(tile)[..]
     }
 
+    pub fn many_mut(&mut self, wanted: &[bool]) -> Vec<(usize, &mut [T])> {
+        self.tiles
+            .iter_mut()
+            .enumerate()
+            .filter(|(i, _)| wanted[*i])
+            .filter_map(|(i, t)| t.as_mut().map(|t| (i, &mut Arc::make_mut(t)[..])))
+            .collect()
+    }
+
     pub fn clear(&mut self, index: usize) {
         self.tiles[index] = None;
     }
@@ -276,6 +285,13 @@ pub enum Mode {
     Replace,
 }
 
+fn next_of<'a>(grid: &mut Option<std::vec::IntoIter<(usize, &'a mut [f32])>>, index: usize) -> Option<&'a mut [f32]> {
+    grid.as_mut().and_then(Iterator::next).map(|(i, s)| {
+        debug_assert_eq!(i, index);
+        s
+    })
+}
+
 pub struct Tiles<'a> {
     pub coverage: &'a mut [f32],
     pub paint: Option<&'a mut [f32]>,
@@ -291,6 +307,7 @@ pub struct StrokeBuffer {
     pub mode: Mode,
     pub body: f32,
     pub lifting: bool,
+    pub split: bool,
     touched: Vec<usize>,
     marked: Vec<bool>,
     rects: Vec<[u16; 4]>,
@@ -311,6 +328,7 @@ impl StrokeBuffer {
             mode: Mode::Flat,
             body: 0.0,
             lifting: false,
+            split: true,
             touched: Vec::new(),
             dirty_marked: marked.clone(),
             rects: vec![EMPTY; marked.len()],
@@ -393,6 +411,35 @@ impl StrokeBuffer {
                 false => None,
             },
         }
+    }
+
+    pub fn tiles_of(&mut self, wanted: &[bool]) -> Vec<(usize, Tiles<'_>)> {
+        let mut paint = match self.mode {
+            Mode::Flat => None,
+            _ => Some(self.paint.many_mut(wanted).into_iter()),
+        };
+        let mut lift = self.lifting.then(|| self.lift.many_mut(wanted).into_iter());
+        let mut ridge = (self.body > 0.0).then(|| self.ridge.many_mut(wanted).into_iter());
+        self.grid
+            .many_mut(wanted)
+            .into_iter()
+            .map(|(index, coverage)| {
+                let (paint, lift, ridge) = (
+                    next_of(&mut paint, index),
+                    next_of(&mut lift, index),
+                    next_of(&mut ridge, index),
+                );
+                (
+                    index,
+                    Tiles {
+                        coverage,
+                        paint,
+                        lift,
+                        ridge,
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn ridge(&self, index: usize) -> Option<&[f32]> {

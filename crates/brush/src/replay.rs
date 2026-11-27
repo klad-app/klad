@@ -123,6 +123,7 @@ fn tiled(width: u32, height: u32, marks: &[Mark], brushes: &BrushSet, only: Opti
         .map(|(t, job)| {
             let mut own = Raster::new(width, height);
             let mut buffer = StrokeBuffer::new(width, height);
+            buffer.split = false;
             let mut only = vec![false; tiles];
             only[t] = true;
             buffer.set_mask(Some(only));

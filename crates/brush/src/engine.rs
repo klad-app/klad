@@ -8,7 +8,13 @@ use klad_core::color::Rgba;
 use klad_core::cut::Cut;
 use klad_core::rng::{Rng, hash2_unit};
 use klad_core::stroke::{Mark, Sample, Stroke};
+use rayon::prelude::*;
 use std::ops::Range;
+
+const REPLACE_SPLIT: usize = 4096;
+const STROKE_SPLIT: usize = 1 << 16;
+const BAND: usize = 16;
+const QUEUE: usize = 2048;
 
 const MIN_RADIUS: f32 = 0.6;
 const SPEED_EASE: f32 = 0.5;
@@ -86,6 +92,8 @@ pub struct StrokePainter {
     previous: Option<(f32, f32)>,
     bristles: Option<Box<Bristles>>,
     fringe: Option<Fringe>,
+    queue: Option<Vec<Dab>>,
+    split: usize,
 }
 
 const STROKE_COLOUR_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -143,6 +151,52 @@ impl StrokePainter {
                 .then(|| Box::new(Bristles::new(stroke.seed ^ 0x5bd1_e995, stroke.size, brush.scale))),
             fringe: (brush.def.fringe > 0.0)
                 .then(|| Fringe::new(stroke.seed ^ 0x2c1b_3c6d, stroke.size, brush.def.fringe)),
+            queue: None,
+            split: usize::MAX,
+        }
+    }
+
+    fn batch(&mut self, stroke: &Stroke, from: usize) {
+        let reach = stroke.size + 2.0;
+        let dabs = arc_length(&stroke.samples) / (stroke.size * self.brush.def.spacing).max(0.5) + 1.0;
+        if self.brush.def.paint.is_none() && dabs * reach * reach >= from as f32 {
+            self.queue = Some(Vec::new());
+            self.split = from;
+        }
+    }
+
+    fn flush(&mut self, buffer: &mut StrokeBuffer) {
+        let Some(queue) = self.queue.as_mut().map(std::mem::take) else {
+            return;
+        };
+        let (bristles, fringe) = (self.bristles.as_deref(), self.fringe.as_ref());
+        let load = |dab: &Dab| bristles.map(|b| (b, b.load(dab.along)));
+        let work: usize = queue
+            .iter()
+            .filter_map(|d| area(buffer, d))
+            .map(|a| (a.x1 - a.x0) * (a.y1 - a.y0))
+            .sum();
+        match work >= self.split {
+            true => {
+                let prepared: Vec<_> = queue
+                    .iter()
+                    .filter_map(|dab| {
+                        let area = area(buffer, dab)?;
+                        Some((dab, area, profile_of(&self.brush, dab, &area, load(dab))))
+                    })
+                    .collect();
+                let stamps: Vec<Stamp> = prepared
+                    .iter()
+                    .map(|(dab, area, profile)| {
+                        Stamp::new(&self.brush, dab, *area, fringe, profile.as_ref().map(|(b, p)| (*b, p)))
+                    })
+                    .collect();
+                paint_banded(buffer, &stamps);
+            }
+            false => queue.into_iter().for_each(|dab| {
+                let load = load(&dab);
+                stamp(buffer, &self.brush, dab, fringe, load)
+            }),
         }
     }
 
@@ -365,10 +419,18 @@ impl StrokePainter {
             Some(PaintDef::Blend { strength }) => {
                 stamp_replace(buffer, &self.brush, dab, fringe, under, Replace::Blend, strength)
             }
-            _ => {
-                let bristles = self.bristles.as_deref().map(|b| (b, b.load(along)));
-                stamp(buffer, &self.brush, dab, fringe, bristles)
-            }
+            _ => match self.queue.as_mut() {
+                Some(queue) => {
+                    queue.push(dab);
+                    if queue.len() >= QUEUE {
+                        self.flush(buffer);
+                    }
+                }
+                None => {
+                    let bristles = self.bristles.as_deref().map(|b| (b, b.load(along)));
+                    stamp(buffer, &self.brush, dab, fringe, bristles)
+                }
+            },
         }
     }
 }
@@ -702,6 +764,7 @@ fn dual_value(brush: &Brush, dab: &Dab, u: f32, v: f32, radius: f32) -> f32 {
     })
 }
 
+#[inline(always)]
 fn texture_value(texture: &Texture, x: usize, y: usize, pressure: f32) -> f32 {
     let g = match texture.scale == 1.0 {
         true => texture.grain.at(x, y),
@@ -720,6 +783,7 @@ fn texture_value(texture: &Texture, x: usize, y: usize, pressure: f32) -> f32 {
     strength * (1.0 - g)
 }
 
+#[derive(Clone, Copy)]
 struct Area {
     x0: usize,
     y0: usize,
@@ -762,100 +826,265 @@ fn stamp(
     fringe: Option<&Fringe>,
     bristles: Option<(&Bristles, f32)>,
 ) {
-    let Some(Area {
-        x0,
-        y0,
-        x1,
-        y1,
-        radius,
-        flow,
-        reach2,
-    }) = area(buffer, &dab)
-    else {
+    let Some(area) = area(buffer, &dab) else {
         return;
     };
-    let (cx, cy, cap) = (dab.cx, dab.cy, dab.cap);
-    let (sin, cos) = (libm::sinf(dab.angle), libm::cosf(dab.angle));
-    let inv_radius = 1.0 / radius;
-    let inv_round = 1.0 / brush.def.roundness;
-    let cols = buffer.grid().cols;
-    let edge = Edge::of(brush, radius);
-    let profile = bristles.map(|(b, load)| (b, b.profile(radius, brush.def.roundness, load, dab.p)));
-    for ty in y0 / TILE..=(y1 - 1) / TILE {
-        for tx in x0 / TILE..=(x1 - 1) / TILE {
-            if buffer.skip(ty * cols + tx) {
-                continue;
+    let profile = profile_of(brush, &dab, &area, bristles);
+    Stamp::new(brush, &dab, area, fringe, profile.as_ref().map(|(b, p)| (*b, p))).paint(buffer);
+}
+
+fn profile_of<'a>(
+    brush: &Brush,
+    dab: &Dab,
+    area: &Area,
+    bristles: Option<(&'a Bristles, f32)>,
+) -> Option<(&'a Bristles, Profile)> {
+    bristles.map(|(b, load)| (b, b.profile(area.radius, brush.def.roundness, load, dab.p)))
+}
+
+struct Stamp<'a> {
+    brush: &'a Brush,
+    dab: &'a Dab,
+    area: Area,
+    fringe: Option<&'a Fringe>,
+    edge: Option<Edge>,
+    profile: Option<(&'a Bristles, &'a Profile)>,
+    sin: f32,
+    cos: f32,
+    inv_radius: f32,
+    inv_round: f32,
+}
+
+impl<'a> Stamp<'a> {
+    #[inline(always)]
+    fn new(
+        brush: &'a Brush,
+        dab: &'a Dab,
+        area: Area,
+        fringe: Option<&'a Fringe>,
+        profile: Option<(&'a Bristles, &'a Profile)>,
+    ) -> Self {
+        let (sin, cos) = (libm::sinf(dab.angle), libm::cosf(dab.angle));
+        Self {
+            brush,
+            edge: Edge::of(brush, area.radius),
+            profile,
+            dab,
+            area,
+            fringe,
+            sin,
+            cos,
+            inv_radius: 1.0 / area.radius,
+            inv_round: 1.0 / brush.def.roundness,
+        }
+    }
+
+    fn tiles(&self, cols: usize) -> impl Iterator<Item = (usize, [usize; 4])> + use<'_> {
+        let Area { x0, y0, x1, y1, .. } = self.area;
+        (y0 / TILE..=(y1 - 1) / TILE).flat_map(move |ty| {
+            (x0 / TILE..=(x1 - 1) / TILE).map(move |tx| {
+                (
+                    ty * cols + tx,
+                    [
+                        x0.max(tx * TILE) - tx * TILE,
+                        y0.max(ty * TILE) - ty * TILE,
+                        x1.min(tx * TILE + TILE) - tx * TILE,
+                        y1.min(ty * TILE + TILE) - ty * TILE,
+                    ],
+                )
+            })
+        })
+    }
+
+    fn paint(&self, buffer: &mut StrokeBuffer) {
+        let cols = buffer.grid().cols;
+        self.tiles(cols).for_each(|(index, rect)| {
+            if buffer.skip(index) {
+                return;
             }
             let Tiles {
-                coverage: tile,
-                mut paint,
-                mut lift,
-                mut ridge,
-            } = buffer.tiles_mut(
-                ty * cols + tx,
-                [
-                    x0.max(tx * TILE) - tx * TILE,
-                    y0.max(ty * TILE) - ty * TILE,
-                    x1.min(tx * TILE + TILE) - tx * TILE,
-                    y1.min(ty * TILE + TILE) - ty * TILE,
-                ],
+                coverage,
+                paint,
+                lift,
+                ridge,
+            } = buffer.tiles_mut(index, rect);
+            let (ox, oy) = ((index % cols) * TILE, (index / cols) * TILE);
+            self.rows(ox, oy, oy..oy + TILE, coverage, paint, lift, ridge);
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn rows(
+        &self,
+        ox: usize,
+        top: usize,
+        band: Range<usize>,
+        coverage: &mut [f32],
+        mut paint: Option<&mut [f32]>,
+        mut lift: Option<&mut [f32]>,
+        mut ridge: Option<&mut [f32]>,
+    ) {
+        let Area { x0, y0, x1, y1, .. } = self.area;
+        let xs = x0.max(ox)..x1.min(ox + TILE);
+        (y0.max(band.start)..y1.min(band.end)).for_each(|y| {
+            let at = (y - top) * TILE;
+            self.row(
+                y,
+                xs.clone(),
+                ox,
+                &mut coverage[at..at + TILE],
+                paint.as_deref_mut().map(|p| &mut p[at * 4..(at + TILE) * 4]),
+                lift.as_deref_mut().map(|l| &mut l[at..at + TILE]),
+                ridge.as_deref_mut().map(|r| &mut r[at..at + TILE]),
+            )
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn row(
+        &self,
+        y: usize,
+        xs: Range<usize>,
+        ox: usize,
+        tile: &mut [f32],
+        mut paint: Option<&mut [f32]>,
+        mut lift: Option<&mut [f32]>,
+        mut ridge: Option<&mut [f32]>,
+    ) {
+        let Self {
+            brush,
+            dab,
+            area,
+            fringe,
+            edge,
+            profile,
+            sin,
+            cos,
+            inv_radius,
+            inv_round,
+        } = self;
+        let (sin, cos, inv_radius, inv_round) = (*sin, *cos, *inv_radius, *inv_round);
+        let Area {
+            radius, flow, reach2, ..
+        } = *area;
+        let (cx, cy, cap) = (dab.cx, dab.cy, dab.cap);
+        let py = y as f32 + 0.5 - cy;
+        for x in xs {
+            let px = x as f32 + 0.5 - cx;
+            let (u, v, d2) = fringed(
+                (px * cos + py * sin) * inv_radius,
+                (py * cos - px * sin) * inv_round * inv_radius,
+                fringe.map(|f| f.reach(dab, px, py, radius)),
             );
-            let (ox, oy) = (tx * TILE, ty * TILE);
-            for y in y0.max(oy)..y1.min(oy + TILE) {
-                let py = y as f32 + 0.5 - cy;
-                let row = (y - oy) * TILE;
-                for x in x0.max(ox)..x1.min(ox + TILE) {
-                    let px = x as f32 + 0.5 - cx;
-                    let (u, v, d2) = fringed(
-                        (px * cos + py * sin) * inv_radius,
-                        (py * cos - px * sin) * inv_round * inv_radius,
-                        fringe.map(|f| f.reach(&dab, px, py, radius)),
-                    );
-                    if d2 >= reach2 {
-                        continue;
-                    }
-                    let (cover, reach) = match &edge {
-                        Some(edge) => edge.cover(libm::sqrtf(d2) * radius),
-                        None => (tip_value(&brush.tip, u, v, d2, radius, dab.pick), 1.0),
-                    };
-                    let mut a = cover * flow;
-                    if dab.count > 0 {
-                        a *= dual_value(brush, &dab, u, v, radius);
-                    }
-                    if let Some(texture) = &brush.grain {
-                        a = (a - texture_value(texture, x, y, dab.p)).max(0.0);
-                    }
-                    if let (Some(ridge), Some((bristles, profile))) = (ridge.as_deref_mut(), &profile)
-                        && a > 0.0
+            if d2 >= reach2 {
+                continue;
+            }
+            let (cover, reach) = match edge {
+                Some(edge) => edge.cover(libm::sqrtf(d2) * radius),
+                None => (tip_value(&brush.tip, u, v, d2, radius, dab.pick), 1.0),
+            };
+            let mut a = cover * flow;
+            if dab.count > 0 {
+                a *= dual_value(brush, dab, u, v, radius);
+            }
+            if let Some(texture) = &brush.grain {
+                a = (a - texture_value(texture, x, y, dab.p)).max(0.0);
+            }
+            if let (Some(ridge), Some((bristles, profile))) = (ridge.as_deref_mut(), profile)
+                && a > 0.0
+            {
+                let r = &mut ridge[x - ox];
+                *r = r.max(bristles.thickness(profile, libm::sqrtf(d2), v));
+            }
+            if a > 0.0 && reach > 0.0 {
+                let at = x - ox;
+                let c = &mut tile[at];
+                let rate = match reach < 1.0 {
+                    true => (a / reach).min(1.0),
+                    false => a.min(1.0),
+                };
+                let gain = (cap * reach - *c) * rate;
+                if gain > 0.0 {
+                    *c += gain;
+                    if let (Some(paint), Some(colour)) = (paint.as_deref_mut(), dab.color)
+                        && gain > 0.0
                     {
-                        let r = &mut ridge[row + x - ox];
-                        *r = r.max(bristles.thickness(profile, libm::sqrtf(d2), v));
+                        let w = &mut paint[at * 4..at * 4 + 4];
+                        (0..3).for_each(|i| w[i] += colour[i] * gain);
+                        w[3] += gain;
                     }
-                    if a > 0.0 && reach > 0.0 {
-                        let at = row + x - ox;
-                        let c = &mut tile[at];
-                        let rate = match reach < 1.0 {
-                            true => (a / reach).min(1.0),
-                            false => a.min(1.0),
-                        };
-                        let gain = (cap * reach - *c) * rate;
-                        if gain > 0.0 {
-                            *c += gain;
-                            if let (Some(paint), Some(colour)) = (paint.as_deref_mut(), dab.color)
-                                && gain > 0.0
-                            {
-                                let w = &mut paint[at * 4..at * 4 + 4];
-                                (0..3).for_each(|i| w[i] += colour[i] * gain);
-                                w[3] += gain;
-                            }
-                            if let (Some(lift), Some(height)) = (lift.as_deref_mut(), dab.lift) {
-                                lift[at] += height * gain;
-                            }
-                        }
+                    if let (Some(lift), Some(height)) = (lift.as_deref_mut(), dab.lift) {
+                        lift[at] += height * gain;
                     }
                 }
             }
         }
+    }
+}
+
+fn paint_banded(buffer: &mut StrokeBuffer, stamps: &[Stamp]) {
+    let cols = buffer.grid().cols;
+    let mut wanted = vec![false; cols * buffer.grid().rows];
+    stamps.iter().for_each(|s| {
+        s.tiles(cols).for_each(|(index, rect)| {
+            if !buffer.skip(index) {
+                buffer.tiles_mut(index, rect);
+                wanted[index] = true;
+            }
+        })
+    });
+    let units: Vec<_> = buffer
+        .tiles_of(&wanted)
+        .into_iter()
+        .flat_map(|(index, tiles)| {
+            let (ox, oy) = ((index % cols) * TILE, (index / cols) * TILE);
+            let bands = TILE / BAND;
+            tiles
+                .coverage
+                .chunks_mut(BAND * TILE)
+                .zip(row_slices(tiles.paint, BAND * TILE * 4, 0..bands))
+                .zip(row_slices(tiles.lift, BAND * TILE, 0..bands))
+                .zip(row_slices(tiles.ridge, BAND * TILE, 0..bands))
+                .enumerate()
+                .map(move |(k, (((c, p), l), r))| (ox, oy + k * BAND, c, p, l, r))
+        })
+        .collect();
+    units
+        .into_par_iter()
+        .for_each(|(ox, top, coverage, mut paint, mut lift, mut ridge)| {
+            stamps
+                .iter()
+                .filter(|s| s.area.x0 < ox + TILE && s.area.x1 > ox && s.area.y0 < top + BAND && s.area.y1 > top)
+                .for_each(|s| {
+                    s.rows(
+                        ox,
+                        top,
+                        top..top + BAND,
+                        coverage,
+                        paint.as_deref_mut(),
+                        lift.as_deref_mut(),
+                        ridge.as_deref_mut(),
+                    )
+                })
+        });
+}
+
+fn split_from(default: usize) -> usize {
+    static FORCED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    FORCED
+        .get_or_init(|| std::env::var("KLAD_SPLIT_FROM").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or(default)
+}
+
+fn row_slices(s: Option<&mut [f32]>, width: usize, rows: Range<usize>) -> Vec<Option<&mut [f32]>> {
+    match s {
+        Some(s) => s[rows.start * width..rows.end * width]
+            .chunks_mut(width)
+            .map(Some)
+            .collect(),
+        None => rows.map(|_| None).collect(),
     }
 }
 
@@ -887,10 +1116,8 @@ fn stamp_replace(
     let (inv_radius, inv_round) = (1.0 / radius, 1.0 / brush.def.roundness);
     let cols = buffer.grid().cols;
     let lifting = buffer.lifting;
-    let changes: Vec<(usize, usize, [f32; 4], f32)> = (y0..y1)
-        .flat_map(|y| (x0..x1).map(move |x| (x, y)))
-        .filter(|&(x, y)| buffer.allowed((y / TILE) * cols + x / TILE))
-        .filter_map(|(x, y)| {
+    let pixel = |x: usize, y: usize| -> Option<(usize, usize, [f32; 4], f32)> {
+        {
             let (px, py) = (x as f32 + 0.5 - dab.cx, y as f32 + 0.5 - dab.cy);
             let (u, v, d2) = fringed(
                 (px * cos + py * sin) * inv_radius,
@@ -936,22 +1163,48 @@ fn stamp_replace(
             };
             let next: [f32; 5] = std::array::from_fn(|c| here[c] + (from[c] - here[c]) * a);
             Some((x, y, [next[0], next[1], next[2], next[3]], next[4]))
-        })
-        .collect();
-    changes.into_iter().for_each(|(x, y, value, height)| {
-        let index = (y / TILE) * cols + x / TILE;
-        let at = (y % TILE) * TILE + x % TILE;
-        let tiles = buffer.tiles_mut(index, [x % TILE, y % TILE, x % TILE + 1, y % TILE + 1]);
-        tiles.coverage[at] = 1.0;
-        if let Some(paint) = tiles.paint {
-            paint[at * 4..at * 4 + 4].copy_from_slice(&value);
         }
-        if let Some(lift) = tiles.lift {
-            lift[at] = height;
-        }
-        if let Some(ridge) = tiles.ridge {
-            ridge[at] = 1.0;
-        }
+    };
+    let row = |y: usize| -> Vec<(usize, usize, [f32; 4], f32)> {
+        (x0..x1)
+            .filter(|&x| buffer.allowed((y / TILE) * cols + x / TILE))
+            .filter_map(|x| pixel(x, y))
+            .collect()
+    };
+    let changes: Vec<(usize, usize, [f32; 4], f32)> = match (y1 - y0) * (x1 - x0) >= split_from(REPLACE_SPLIT) {
+        true => (y0..y1).into_par_iter().flat_map_iter(row).collect(),
+        false => (y0..y1).flat_map(row).collect(),
+    };
+    let groups = changes.iter().enumerate().fold(
+        Vec::<(usize, [usize; 4], Vec<usize>)>::new(),
+        |mut groups, (k, &(x, y, _, _))| {
+            let (index, lx, ly) = ((y / TILE) * cols + x / TILE, x % TILE, y % TILE);
+            match groups.iter_mut().find(|g| g.0 == index) {
+                Some(g) => {
+                    g.1 = [g.1[0].min(lx), g.1[1].min(ly), g.1[2].max(lx + 1), g.1[3].max(ly + 1)];
+                    g.2.push(k);
+                }
+                None => groups.push((index, [lx, ly, lx + 1, ly + 1], vec![k])),
+            }
+            groups
+        },
+    );
+    groups.into_iter().for_each(|(index, rect, members)| {
+        let mut tiles = buffer.tiles_mut(index, rect);
+        members.into_iter().for_each(|k| {
+            let (x, y, value, height) = changes[k];
+            let at = (y % TILE) * TILE + x % TILE;
+            tiles.coverage[at] = 1.0;
+            if let Some(paint) = tiles.paint.as_deref_mut() {
+                paint[at * 4..at * 4 + 4].copy_from_slice(&value);
+            }
+            if let Some(lift) = tiles.lift.as_deref_mut() {
+                lift[at] = height;
+            }
+            if let Some(ridge) = tiles.ridge.as_deref_mut() {
+                ridge[at] = 1.0;
+            }
+        });
     });
 }
 
@@ -1236,9 +1489,13 @@ pub fn draw_stroke(buffer: &mut StrokeBuffer, brush: &Brush, stroke: &Stroke) ->
 
 pub fn draw_stroke_on(buffer: &mut StrokeBuffer, brush: &Brush, stroke: &Stroke, under: Option<&Raster>) -> usize {
     let mut painter = StrokePainter::new(brush, stroke);
+    if buffer.split {
+        painter.batch(stroke, split_from(STROKE_SPLIT));
+    }
     buffer.mode = painter.mode();
     stroke.samples.iter().for_each(|s| painter.push_on(s, buffer, under));
     painter.end(buffer, under);
+    painter.flush(buffer);
     painter.dabs()
 }
 
@@ -1294,6 +1551,76 @@ mod tests {
     use super::*;
     use klad_core::stroke::marks;
     use klad_core::synth::Synth;
+
+    #[test]
+    fn a_stroke_drawn_in_bands_on_many_threads_matches_one_drawn_dab_by_dab() {
+        let brushes = BrushSet::presets();
+        let (w, h) = (700u32, 600u32);
+        let plain: Vec<String> = brushes
+            .defs()
+            .filter(|(_, d)| d.paint.is_none())
+            .map(|(id, _)| id.to_string())
+            .collect();
+        assert!(plain.len() > 5);
+        let probe = StrokeBuffer::new(w, h);
+        let (cols, rows) = (probe.grid().cols, probe.grid().rows);
+        let checker: Vec<bool> = (0..cols * rows).map(|i| (i % cols + i / cols) % 2 == 0).collect();
+        let bits = |s: Option<&[f32]>| s.map(|s| s.iter().map(|v| v.to_bits()).collect::<Vec<u32>>());
+        let mut longest = 0;
+        [None, Some(checker)].into_iter().for_each(|mask| {
+            plain.iter().for_each(|name| {
+                let mut synth = Synth::canvas(w as f32, h as f32);
+                synth.brushes = vec![name.clone()];
+                synth.sizes = vec![8.0, 40.0, 120.0];
+                synth.max_len = 300.0;
+                let mut raster = Raster::new(w, h);
+                let mut strokes = synth.strokes(5, 11);
+                let mut long = strokes[0].clone();
+                long.size = 3.0;
+                long.samples = (0..=60)
+                    .map(|i| {
+                        let t = i as f32 / 60.0;
+                        Sample::quantize(50.0 + 600.0 * t, 300.0 + 250.0 * (t * 25.0).sin(), 0.8, (0.0, 0.0), 5.0)
+                    })
+                    .collect();
+                strokes.push(long);
+                strokes.iter().for_each(|stroke| {
+                    let brush = brushes.get(&stroke.brush).unwrap();
+                    let draw = |banded: bool| {
+                        let mut buffer = StrokeBuffer::new(w, h);
+                        buffer.set_mask(mask.clone());
+                        let mut painter = StrokePainter::new(brush, stroke);
+                        if banded {
+                            painter.batch(stroke, 0);
+                        }
+                        buffer.mode = painter.mode();
+                        stroke
+                            .samples
+                            .iter()
+                            .for_each(|s| painter.push_on(s, &mut buffer, Some(&raster)));
+                        painter.end(&mut buffer, Some(&raster));
+                        painter.flush(&mut buffer);
+                        (buffer, painter.dabs())
+                    };
+                    let ((mut one, _), (many, dabs)) = (draw(false), draw(true));
+                    longest = longest.max(dabs);
+                    assert_eq!(one.touched(), many.touched(), "{name}: touched tiles");
+                    one.touched().iter().for_each(|&i| {
+                        assert_eq!(one.rect(i), many.rect(i), "{name}: rect of tile {i}");
+                        assert_eq!(bits(one.coverage(i)), bits(many.coverage(i)), "{name}: coverage of {i}");
+                        assert_eq!(bits(one.paint(i)), bits(many.paint(i)), "{name}: paint of {i}");
+                        assert_eq!(bits(one.lift(i)), bits(many.lift(i)), "{name}: lift of {i}");
+                        assert_eq!(bits(one.ridge(i)), bits(many.ridge(i)), "{name}: ridge of {i}");
+                    });
+                    land_stroke(&mut raster, &mut one, stroke, brush);
+                });
+            });
+        });
+        assert!(
+            longest > 2 * QUEUE,
+            "a stroke flushes its queue on the way: {longest} dabs"
+        );
+    }
 
     fn alpha(raster: &Raster, x: usize, y: usize) -> f32 {
         raster
