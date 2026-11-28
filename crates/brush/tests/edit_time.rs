@@ -244,3 +244,163 @@ fn full_replay_time() {
         });
     });
 }
+
+#[test]
+#[ignore]
+fn mark_times() {
+    let Ok(path) = std::env::var("KLAD_EDIT_BUNDLE") else {
+        eprintln!("set KLAD_EDIT_BUNDLE and KLAD_EDIT_LAYER");
+        return;
+    };
+    let layer = std::env::var("KLAD_EDIT_LAYER").unwrap();
+    let bundle = Bundle::open(&path).unwrap();
+    let brushes = BrushSet::for_bundle(&bundle).unwrap();
+    let found = bundle.doc.find_layer(&layer).unwrap();
+    let cel = found.cels()[0].id.clone();
+    let marks = bundle.read_marks(&found.id, &cel).unwrap();
+    let (w, h) = (bundle.doc.canvas.width, bundle.doc.canvas.height);
+    let mut raster = klad_brush::Raster::new(w, h);
+    let mut buffer = klad_brush::StrokeBuffer::new(w, h);
+    let mut total = 0.0;
+    marks.iter().enumerate().for_each(|(i, mark)| {
+        let (name, size, length, on) = match mark {
+            klad_core::stroke::Mark::Stroke(s) => (
+                s.brush.clone(),
+                s.size,
+                s.samples
+                    .windows(2)
+                    .map(|w| ((w[1].x - w[0].x) as f32).hypot((w[1].y - w[0].y) as f32) / 16.0)
+                    .sum::<f32>(),
+                s.on.len(),
+            ),
+            klad_core::stroke::Mark::Fill(_) => ("fill".to_string(), 0.0, 0.0, 0),
+        };
+        let start = Instant::now();
+        let tiles = klad_brush::paint_mark(&mut raster, &mut buffer, &brushes, mark)
+            .unwrap()
+            .len();
+        let took = start.elapsed().as_secs_f64() * 1000.0;
+        total += took;
+        buffer.reset();
+        println!(
+            "{i} {} {name} size {size:.0} path {length:.0} on {on} tiles {tiles} {took:.1} ms total {total:.0} ms",
+            mark.id()
+        );
+    });
+}
+
+#[test]
+#[ignore]
+fn edit_kinds() {
+    let Ok(path) = std::env::var("KLAD_EDIT_BUNDLE") else {
+        eprintln!("set KLAD_EDIT_BUNDLE and KLAD_EDIT_LAYER");
+        return;
+    };
+    let layer = std::env::var("KLAD_EDIT_LAYER").unwrap();
+    let bundle = Bundle::open(&path).unwrap();
+    let brushes = BrushSet::for_bundle(&bundle).unwrap();
+    let found = bundle.doc.find_layer(&layer).unwrap();
+    let cel = found.cels()[0].id.clone();
+    let marks = bundle.read_marks(&found.id, &cel).unwrap();
+    let (w, h) = (bundle.doc.canvas.width, bundle.doc.canvas.height);
+    let n = marks.len();
+    let moved = |at: usize| {
+        let mut next = marks.clone();
+        let mut change = MarkChange::Transform {
+            ids: vec![marks[at].id()],
+            transform: MarkTransform {
+                x: 6.0,
+                ..Default::default()
+            },
+        };
+        markedit::apply(&mut next, &mut change, &cel, bundle.doc.mark_ids(&cel)).unwrap();
+        next
+    };
+    let edits: Vec<(String, Vec<klad_core::stroke::Mark>)> = vec![
+        ("undo the last mark".into(), marks[..n - 1].to_vec()),
+        (format!("move the last mark ({})", n - 1), moved(n - 1)),
+        (format!("move mark {}", n / 2), moved(n / 2)),
+        ("move the first mark".into(), moved(0)),
+    ];
+    let (fresh, raster, _) = CelReplay::replay(w, h, marks.clone(), &brushes).unwrap();
+    println!(
+        "{} marks, {} snapshots after a full redraw ({:?}), {} MB",
+        n,
+        fresh.checkpoints().len(),
+        fresh.checkpoints().iter().rev().take(6).collect::<Vec<_>>(),
+        fresh.checkpoint_bytes() >> 20
+    );
+    [("after a full redraw", false), ("opened from the cache", true)]
+        .iter()
+        .for_each(|(how, cached)| {
+            edits.iter().for_each(|(label, next)| {
+                let mut replay = match cached {
+                    true => CelReplay::from_cache(w, h, fresh.keys().to_vec(), fresh.footprints().to_vec())
+                        .with_marks(marks.clone())
+                        .unwrap(),
+                    false => CelReplay::replay(w, h, marks.clone(), &brushes).unwrap().0,
+                };
+                let mut raster = raster.clone();
+                let start = Instant::now();
+                let there = replay.update(&mut raster, next.clone(), &brushes).unwrap();
+                let took = start.elapsed().as_secs_f64() * 1000.0;
+                let start = Instant::now();
+                let back = replay.update(&mut raster, marks.clone(), &brushes).unwrap();
+                let undo = start.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "{how}: {label}: {took:.0} ms ({} replayed, full {}), back: {undo:.0} ms ({} replayed, full {})",
+                    there.replayed, there.full, back.replayed, back.full
+                );
+            })
+        });
+}
+
+#[test]
+#[ignore]
+fn move_growth() {
+    let Ok(path) = std::env::var("KLAD_EDIT_BUNDLE") else {
+        eprintln!("set KLAD_EDIT_BUNDLE and KLAD_EDIT_LAYER");
+        return;
+    };
+    let layer = std::env::var("KLAD_EDIT_LAYER").unwrap();
+    let bundle = Bundle::open(&path).unwrap();
+    let found = bundle.doc.find_layer(&layer).unwrap();
+    let cel = found.cels()[0].id.clone();
+    let marks = bundle.read_marks(&found.id, &cel).unwrap();
+    let brush_of = |m: &klad_core::stroke::Mark| match m {
+        klad_core::stroke::Mark::Stroke(s) => s.brush.clone(),
+        klad_core::stroke::Mark::Fill(_) => "fill".into(),
+    };
+    [0, marks.len() / 2, marks.len() - 1].iter().for_each(|&at| {
+        let mut next = marks.clone();
+        let mut change = MarkChange::Transform {
+            ids: vec![marks[at].id()],
+            transform: MarkTransform {
+                x: 6.0,
+                ..Default::default()
+            },
+        };
+        markedit::apply(&mut next, &mut change, &cel, bundle.doc.mark_ids(&cel)).unwrap();
+        let old: std::collections::BTreeSet<u32> = marks.iter().map(|m| m.id()).collect();
+        let added: Vec<String> = next.iter().filter(|m| !old.contains(&m.id())).map(brush_of).collect();
+        let changed = next
+            .iter()
+            .filter(|m| old.contains(&m.id()))
+            .filter(|m| marks.iter().find(|o| o.id() == m.id()).is_some_and(|o| o != *m))
+            .count();
+        println!(
+            "move mark {at} ({}, id {}): {} -> {} marks, {} changed, added {:?}",
+            brush_of(&marks[at]),
+            marks[at].id(),
+            marks.len(),
+            next.len(),
+            changed,
+            added
+                .iter()
+                .fold(std::collections::BTreeMap::<&str, usize>::new(), |mut m, b| {
+                    *m.entry(b.as_str()).or_default() += 1;
+                    m
+                })
+        );
+    });
+}
