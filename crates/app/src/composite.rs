@@ -25,6 +25,7 @@ use std::fs;
 use std::path::Path;
 
 const CACHE_BYTES: usize = 1 << 30;
+const SNAPSHOTS: usize = 256 << 20;
 
 pub type Tiles = Vec<(usize, Vec<f16>)>;
 
@@ -1715,6 +1716,7 @@ impl Scene {
         stroke: Stroke,
         buffer: &mut StrokeBuffer,
         blend: StrokeBlend,
+        def: Option<&klad_core::brushes::BrushDef>,
     ) -> Result<Vec<usize>> {
         self.end_previews()?;
         self.bundle.ensure_unchanged()?;
@@ -1727,7 +1729,7 @@ impl Scene {
             .cels
             .get_mut(&cel)
             .ok_or_else(|| crate::report::bug(format!("drawing {cel} has no strokes")))?;
-        Ok(data.replay.commit_stroke(raster, stroke, buffer, blend))
+        Ok(data.replay.commit_stroke(raster, stroke, buffer, blend, def))
     }
 
     pub fn commit_fill(&mut self, fill: Fill, brushes: &BrushSet) -> Result<Vec<usize>> {
@@ -2194,10 +2196,22 @@ impl Scene {
             self.used.insert(c.clone(), tick);
         });
         let active = self.active_cel();
-        self.cels
-            .iter_mut()
-            .filter(|(id, _)| Some(*id) != active.as_ref())
-            .for_each(|(_, data)| data.replay.drop_checkpoints());
+        let mut recent: Vec<(u64, String)> = self
+            .cels
+            .keys()
+            .filter(|id| Some(*id) != active.as_ref())
+            .map(|id| (self.used.get(id).copied().unwrap_or(0), id.clone()))
+            .collect();
+        recent.sort_by_key(|(used, _)| std::cmp::Reverse(*used));
+        let mut kept = 0usize;
+        recent.iter().for_each(|(_, id)| {
+            if let Some(data) = self.cels.get_mut(id) {
+                kept += data.replay.checkpoint_bytes();
+                if kept > SNAPSHOTS {
+                    data.replay.drop_checkpoints();
+                }
+            }
+        });
         let mut others: Vec<(u64, String, usize)> = self
             .rasters
             .iter()
@@ -2659,6 +2673,36 @@ mod tests {
         out
     }
 
+    #[test]
+    fn a_layers_snapshots_stay_when_another_layer_becomes_active() {
+        let dir = std::env::temp_dir().join(format!("draw-scene-snapshots-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut doc = Document::new(600, 300);
+        doc.layers = vec![Layer::paint("a", "a", "ca"), Layer::paint("b", "b", "cb")];
+        let bundle = Bundle::create(&dir, doc).unwrap();
+        let mut painted = marks(Synth::canvas(600.0, 300.0).strokes(300, 3));
+        painted.push(Mark::from(
+            Stroke::new(0, "smudge", [0.5, 0.4, 0.3, 1.0], 60.0, 9)
+                .with_points(&[(100.0, 100.0, 1.0), (300.0, 160.0, 1.0)], 4.0),
+        ));
+        painted.iter_mut().enumerate().for_each(|(i, m)| m.set_id(i as u32 + 1));
+        bundle.write_marks("a", "ca", &painted).unwrap();
+        bundle
+            .write_marks("b", "cb", &marks(Synth::canvas(600.0, 300.0).strokes(20, 4)))
+            .unwrap();
+        let mut scene = Scene::open(&dir).unwrap();
+        scene.set_active(vec![0]).unwrap();
+        let held = scene.cels["ca"].replay.checkpoints();
+        assert!(held.len() > 2, "the smudged layer has snapshots: {held:?}");
+        scene.set_active_later(vec![1]);
+        assert_eq!(
+            scene.cels["ca"].replay.checkpoints(),
+            held,
+            "kept while another layer is active"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn bundle(name: &str, top_blend: Blend) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("draw-scene-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2788,7 +2832,9 @@ mod tests {
             live.iter().any(|(i, _)| *i == 1),
             "the glow's reach brings in the next tile"
         );
-        scene.commit_stroke(stroke, &mut buffer, StrokeBlend::Normal).unwrap();
+        scene
+            .commit_stroke(stroke, &mut buffer, StrokeBlend::Normal, None)
+            .unwrap();
         let after = scene.compose(&[1], None).unwrap();
         let (b, l, a) = (
             pixel(&before, 262, 240),
@@ -2967,7 +3013,9 @@ mod tests {
         assert_eq!(scene.active_cel().as_deref(), Some("a0"));
         let before = scene.rasters["a0"].hash();
         let (stroke, mut buffer) = line_stroke(50, (20.0, 280.0), (580.0, 20.0), &brushes);
-        scene.commit_stroke(stroke, &mut buffer, StrokeBlend::Normal).unwrap();
+        scene
+            .commit_stroke(stroke, &mut buffer, StrokeBlend::Normal, None)
+            .unwrap();
         scene.save_active("stroke").unwrap();
         assert_ne!(scene.rasters["a0"].hash(), before);
         assert_eq!(scene.bundle.read_marks("a", "a0").unwrap().len(), 21);
@@ -2976,7 +3024,9 @@ mod tests {
         scene.set_frame(3, &brushes).unwrap();
         assert_eq!(scene.active_cel(), None);
         let (stroke, mut buffer) = line_stroke(1, (20.0, 20.0), (580.0, 280.0), &brushes);
-        scene.commit_stroke(stroke, &mut buffer, StrokeBlend::Normal).unwrap();
+        scene
+            .commit_stroke(stroke, &mut buffer, StrokeBlend::Normal, None)
+            .unwrap();
         scene.save_active("stroke").unwrap();
         let layer = scene.bundle.doc.layer("a").unwrap();
         let fresh = layer.cel_at(3).unwrap();
@@ -3003,7 +3053,9 @@ mod tests {
         scene.set_active(path).unwrap();
         let paint = |scene: &mut Scene, y: f32| {
             let (stroke, mut buffer) = line_stroke(scene.next_mark_id(), (40.0, y), (560.0, y), &brushes);
-            scene.commit_stroke(stroke, &mut buffer, StrokeBlend::Normal).unwrap();
+            scene
+                .commit_stroke(stroke, &mut buffer, StrokeBlend::Normal, None)
+                .unwrap();
             scene.save_active("stroke").unwrap();
         };
         paint(&mut scene, 60.0);
@@ -3317,7 +3369,7 @@ mod tests {
         stroke.samples.iter().for_each(|s| live.push(s, &mut buffer));
         assert!(
             !scene
-                .commit_stroke(stroke, &mut buffer, StrokeBlend::Normal)
+                .commit_stroke(stroke, &mut buffer, StrokeBlend::Normal, None)
                 .unwrap()
                 .is_empty()
         );
@@ -3900,7 +3952,9 @@ mod tests {
         let mut buffer = StrokeBuffer::new(64, 64);
         let mut live = StrokePainter::new(brushes.get("ink").unwrap(), &stroke);
         stroke.samples.iter().for_each(|s| live.push(s, &mut buffer));
-        scene.commit_stroke(stroke, &mut buffer, StrokeBlend::Normal).unwrap();
+        scene
+            .commit_stroke(stroke, &mut buffer, StrokeBlend::Normal, None)
+            .unwrap();
         scene.save_active("stroke").unwrap();
         let reopened = Bundle::open(&dir).unwrap();
         let cel = reopened.doc.layer("p").unwrap().cels()[0].id.clone();
@@ -4095,7 +4149,9 @@ mod tests {
         let at = (120 * 256 + 250) * 4;
         let live_rgb = [0, 1, 2].map(|c| (shown[at + c].to_f32() / shown[at + 3].to_f32() * 255.0).round() as u8);
         assert_ne!(live_rgb, before, "the live stroke on the mask changes nothing");
-        scene.commit_stroke(stroke, &mut buffer, StrokeBlend::Normal).unwrap();
+        scene
+            .commit_stroke(stroke, &mut buffer, StrokeBlend::Normal, None)
+            .unwrap();
         scene.save_active("stroke").unwrap();
         let after = tile_rgb(&scene, 250, 120);
         assert_ne!(after, before, "the committed mask stroke changes nothing");
@@ -4129,7 +4185,9 @@ mod tests {
             let mut buffer = StrokeBuffer::new(600, 300);
             let mut live = StrokePainter::new(brushes.get("ink").unwrap(), &stroke);
             stroke.samples.iter().for_each(|s| live.push(s, &mut buffer));
-            scene.commit_stroke(stroke, &mut buffer, StrokeBlend::Normal).unwrap();
+            scene
+                .commit_stroke(stroke, &mut buffer, StrokeBlend::Normal, None)
+                .unwrap();
             scene.save_active("stroke").unwrap();
             let after = scene.compose(&all, None).unwrap();
             let changed = before

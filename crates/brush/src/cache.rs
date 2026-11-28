@@ -77,6 +77,19 @@ impl CelCache {
         self.holds_key(cel, self.key(&bytes))
     }
 
+    fn snapshots_path(&self, cel: &str) -> PathBuf {
+        self.dir.join(format!("{cel}.snaps"))
+    }
+
+    fn stored(&self, cel: &str, key: u64) -> impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static {
+        let (path, base) = (self.snapshots_path(cel), self.base);
+        move || {
+            let bytes = fs::read(&path).ok()?;
+            let fits = bytes.len() >= 16 && bytes[..8] == key.to_le_bytes() && bytes[8..16] == base.to_le_bytes();
+            fits.then(|| zstd::decode_all(&bytes[16..]).ok()).flatten()
+        }
+    }
+
     fn paths(&self, cel: &str) -> (PathBuf, PathBuf) {
         (
             self.dir.join(format!("{cel}.raster")),
@@ -127,7 +140,9 @@ impl CelCache {
                     .ok()
                     .filter(|(k, _)| *k == key)
                     .and_then(|(_, (keys, footprints))| {
-                        CelReplay::from_cache(w, h, keys, footprints).with_marks(marks().ok()?)
+                        CelReplay::from_cache(w, h, keys, footprints)
+                            .with_marks(marks().ok()?)
+                            .map(|replay| replay.with_stored(self.stored(cel, key)))
                     }),
             };
             if let Some(replay) = replay {
@@ -144,7 +159,10 @@ impl CelCache {
         let marks = marks()?;
         let start = Instant::now();
         let stale = self.record(cel).and_then(|(k, (keys, footprints))| {
-            Ok((CelReplay::from_cache(w, h, keys, footprints), self.raster(cel, k)?))
+            Ok((
+                CelReplay::from_cache(w, h, keys, footprints).with_stored(self.stored(cel, k)),
+                self.raster(cel, k)?,
+            ))
         });
         let stale = stale.and_then(|(replay, raster)| {
             let known: std::collections::BTreeSet<(u32, u64)> = replay.keys().iter().copied().collect();
@@ -205,7 +223,7 @@ impl CelCache {
         let (w, h) = self.size;
         Ok(CelReplay::from_cache(w, h, keys, footprints)
             .with_marks(marks)
-            .map(|replay| (replay, fnv(FNV_OFFSET, &bytes))))
+            .map(|replay| (replay.with_stored(self.stored(cel, key)), fnv(FNV_OFFSET, &bytes))))
     }
 
     pub fn store(&self, cel: &str, key: u64, raster: &Raster, replay: &CelReplay) -> Result<()> {
@@ -218,6 +236,17 @@ impl CelCache {
         let kept: (&[(u32, u64)], &[Vec<u32>]) = (replay.keys(), replay.footprints());
         bytes.extend(zstd::encode_all(&serde_json::to_vec(&kept)?[..], 1)?);
         write_atomic(&record, &bytes)?;
+        let snapshots = self.snapshots_path(cel);
+        match replay.encode_snapshots() {
+            Some(raw) => {
+                let mut bytes = [key.to_le_bytes(), self.base.to_le_bytes()].concat();
+                bytes.extend(zstd::encode_all(&raw[..], 1)?);
+                write_atomic(&snapshots, &bytes)?;
+            }
+            None => {
+                let _ = fs::remove_file(&snapshots);
+            }
+        }
         prune(&self.dir, BUDGET);
         Ok(())
     }
@@ -258,6 +287,120 @@ mod tests {
     use klad_core::doc::{Document, Layer};
     use klad_core::stroke::marks;
     use klad_core::synth::Synth;
+
+    #[test]
+    fn snapshots_kept_with_the_cache_let_an_edit_after_reopening_redraw_only_what_changed() {
+        crate::replay::WORK_EVERY.set(crate::replay::WORK / 8.0);
+        let dir = std::env::temp_dir().join(format!("draw-cel-snapshots-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (w, h) = (1024u32, 768u32);
+        let mut doc = Document::new(w, h);
+        doc.layers.push(Layer::paint("l1", "paint", "c1"));
+        let bundle = Bundle::create(&dir, doc).unwrap();
+        let brushes = BrushSet::for_bundle(&bundle).unwrap();
+        let mut all = marks(Synth::canvas(w as f32, h as f32).strokes(30, 5));
+        all.extend((0..6u32).map(|k| {
+            let (x, y) = (60.0 + (k * 263 % 700) as f32, 60.0 + (k * 151 % 500) as f32);
+            Mark::from(
+                klad_core::stroke::Stroke::new(0, "smudge", [0.6, 0.3, 0.2, 1.0], 90.0, k)
+                    .with_points(&[(x, y, 0.8), (x + 150.0, y + 50.0, 1.0), (x + 260.0, y, 0.7)], 4.0),
+            )
+        }));
+        all.iter_mut().enumerate().for_each(|(i, m)| m.set_id(i as u32 + 1));
+        bundle.write_marks("l1", "c1", &all).unwrap();
+        let cache = CelCache::new(&bundle, &brushes, Write::Always);
+        let first = cache.load(&bundle, &brushes, "l1", "c1", true).unwrap();
+        assert_eq!(first.how, How::Replayed);
+        let file = dir.join(".cache/tiles/c1.snaps");
+        assert!(file.exists(), "the snapshots are kept with the cache");
+        let recolour = |marks: &[Mark], id: u32, colour: &str| {
+            let mut out = marks.to_vec();
+            let mut change = klad_core::markedit::MarkChange::Set {
+                id,
+                props: serde_json::json!({ "color": colour }).as_object().unwrap().clone(),
+            };
+            klad_core::markedit::apply(&mut out, &mut change, "c1", Default::default()).unwrap();
+            out
+        };
+        let last = recolour(&all, all.len() as u32, "#2050c0");
+        let (_, fresh, _) = CelReplay::replay(w, h, last.clone(), &brushes).unwrap();
+        let mut opened = cache.load(&bundle, &brushes, "l1", "c1", true).unwrap();
+        assert_eq!(opened.how, How::Cached);
+        assert_eq!(
+            opened.replay.checkpoints(),
+            [0],
+            "nothing is read until an edit needs it"
+        );
+        let done = opened
+            .replay
+            .update(&mut opened.raster, last.clone(), &brushes)
+            .unwrap();
+        assert_eq!(opened.raster.hash(), fresh.hash());
+        assert!(
+            done.replayed <= 1,
+            "after reopening, a change to the last smudge paints only it: {done:?}"
+        );
+        bundle.write_marks("l1", "c1", &last).unwrap();
+        let closing = cache.load(&bundle, &brushes, "l1", "c1", true).unwrap();
+        assert!(matches!(closing.how, How::Updated(n) if n <= 1), "{:?}", closing.how);
+        assert_eq!(closing.raster.hash(), fresh.hash());
+        let mut painted = cache.load(&bundle, &brushes, "l1", "c1", true).unwrap();
+        let mut more = last.clone();
+        more.push(Mark::from(
+            klad_core::stroke::Stroke::new(0, "ink", [0.1, 0.1, 0.1, 1.0], 200.0, 77)
+                .with_points(&[(100.0, 640.0, 1.0), (500.0, 660.0, 1.0)], 4.0),
+        ));
+        let id = more.len() as u32 + 100;
+        more.last_mut().unwrap().set_id(id);
+        let undone = more[..more.len() - 1].to_vec();
+        let (Mark::Stroke(stroke), Some(def)) = (more.last().unwrap().clone(), brushes.def("ink")) else {
+            unreachable!("an ink stroke")
+        };
+        let brush = brushes.get("ink").unwrap();
+        let mut buffer = crate::StrokeBuffer::new(w, h);
+        crate::engine::draw_stroke_on(&mut buffer, brush, &stroke, Some(&painted.raster));
+        painted
+            .replay
+            .commit_stroke(&mut painted.raster, stroke, &mut buffer, brush.blend, Some(def));
+        assert!(
+            painted.replay.checkpoints().len() > 1,
+            "the wide stroke leaves a snapshot of its own: {:?}",
+            painted.replay.checkpoints()
+        );
+        let undo = painted
+            .replay
+            .update(&mut painted.raster, undone.clone(), &brushes)
+            .unwrap();
+        let changed = recolour(&undone, all.len() as u32, "#c08020");
+        let done = painted
+            .replay
+            .update(&mut painted.raster, changed.clone(), &brushes)
+            .unwrap();
+        let (_, expected, _) = CelReplay::replay(w, h, changed, &brushes).unwrap();
+        assert_eq!(painted.raster.hash(), expected.hash());
+        assert!(
+            undo.replayed <= 1,
+            "painting first still finds the kept snapshots: {undo:?}"
+        );
+        assert!(
+            done.replayed <= 1,
+            "a change to the smudge before it paints only it: {done:?}"
+        );
+        let mut bytes = fs::read(&file).unwrap();
+        bytes[..8].copy_from_slice(&[0; 8]);
+        fs::write(&file, &bytes).unwrap();
+        let again = recolour(&last, all.len() as u32 - 1, "#20c080");
+        let mut other = cache.load(&bundle, &brushes, "l1", "c1", true).unwrap();
+        other.replay.update(&mut other.raster, again.clone(), &brushes).unwrap();
+        let (_, expected, _) = CelReplay::replay(w, h, again, &brushes).unwrap();
+        assert_eq!(
+            other.raster.hash(),
+            expected.hash(),
+            "snapshots of another version are not used"
+        );
+        crate::replay::WORK_EVERY.set(f32::INFINITY);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_cached_drawing_loads_its_pixels_and_edit_record_and_an_edited_one_updates() {

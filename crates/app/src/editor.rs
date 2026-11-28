@@ -4188,11 +4188,16 @@ impl Editor {
         let attaching = Instant::now();
         live.stroke.on = self.attaching(&live.stroke, &live.brush.def);
         let attach = ms(attaching);
-        let mut touched = self.scene.commit_stroke(live.stroke, &mut self.buffer, blend)?;
+        let mut touched = self
+            .scene
+            .commit_stroke(live.stroke, &mut self.buffer, blend, Some(&live.brush.def))?;
         if let Some((_, mut copy, _)) = live.twin {
             copy.id = self.scene.next_mark_id();
             copy.on = self.attaching(&copy, &live.brush.def);
-            touched.extend(self.scene.commit_stroke(copy, &mut self.mirror_buffer, blend)?);
+            touched.extend(
+                self.scene
+                    .commit_stroke(copy, &mut self.mirror_buffer, blend, Some(&live.brush.def))?,
+            );
         }
         let commit = ms(start);
         self.brush_last = self.scene.active_id().zip(ending);
