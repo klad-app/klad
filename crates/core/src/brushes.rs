@@ -516,6 +516,12 @@ pub fn library(id: &str) -> Option<BrushDef> {
     parse_set(LIBRARY, id)
 }
 
+pub fn library_def(id: &str) -> Option<&'static BrushDef> {
+    static DEFS: std::sync::OnceLock<BTreeMap<&'static str, BrushDef>> = std::sync::OnceLock::new();
+    DEFS.get_or_init(|| LIBRARY.iter().filter_map(|(id, _)| Some((*id, library(id)?))).collect())
+        .get(id)
+}
+
 pub fn legacy_m1(id: &str) -> Option<BrushDef> {
     parse_set(M1, id)
 }

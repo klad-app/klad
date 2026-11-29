@@ -10,6 +10,7 @@
 ### Changed
 
 - The brush menu in the bar above the canvas shows only while the Brush pane is folded or the panels are hidden, and lists only the current tool's brushes: the paint brushes with the brush, the brushes that smudge or blend with the smudge and blend tool.
+- A smudge or blend painted over several strokes stays where you painted it when you move, turn, lasso or bend only some of those strokes; it moves with them when they all move together. It was copied onto each stroke that moved, so every move added full-size smudges to the drawing and slowed it down, and the copy smudged whatever lay at the new place. Erasers still go with each stroke they erase. `klad transform`, `klad set` and the lasso follow the same rule.
 
 ### Fixed
 

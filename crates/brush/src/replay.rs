@@ -1078,9 +1078,16 @@ mod tests {
 
     fn edited(marks: &[Mark], changes: Vec<MarkChange>) -> Vec<Mark> {
         let mut out = marks.to_vec();
-        changes
-            .into_iter()
-            .for_each(|mut c| markedit::apply(&mut out, &mut c, "c1", Default::default()).unwrap());
+        changes.into_iter().for_each(|mut c| {
+            markedit::apply(
+                &mut out,
+                &mut c,
+                "c1",
+                Default::default(),
+                klad_core::brushes::library_def,
+            )
+            .unwrap()
+        });
         out
     }
 

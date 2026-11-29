@@ -4802,6 +4802,65 @@ fn erasers_follow_their_strokes_and_attached_only_and_detach_reach_them() {
 }
 
 #[test]
+fn a_smudge_over_two_strokes_comes_along_when_both_move_and_stays_when_one_does() {
+    let path = sample("smudge-stays");
+    Bundle::open(&path)
+        .unwrap()
+        .apply(
+            &parse_lines(
+                r##"{"op":"stroke","layer":"l6","path":"M300 330 L480 330","size":20}
+{"op":"stroke","layer":"l6","path":"M300 370 L480 370","size":20}
+{"op":"stroke","layer":"l6","brush":"smudge","path":"M390 300 L390 400","size":40}
+{"op":"stroke","layer":"l6","brush":"eraser","path":"M450 300 L450 400","size":16}"##,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut h = harness(editor(&path), vec2(1440.0, 1000.0));
+    activate(&mut h, "lines");
+    h.run_steps(3);
+    let ids: Vec<u32> = h.state().scene.marks_of("c6").iter().map(|m| m.id()).collect();
+    let (one, two, smudge, eraser) = (
+        ids[ids.len() - 4],
+        ids[ids.len() - 3],
+        ids[ids.len() - 2],
+        ids[ids.len() - 1],
+    );
+    assert_eq!(stroke_on(&h, smudge).unwrap().on, vec![one, two]);
+    assert_eq!(stroke_on(&h, eraser).unwrap().on, vec![one, two]);
+    h.state_mut().tool = Tool::Strokes;
+    let nudge = |h: &mut Harness<'static, Editor>, ids: Vec<u32>| {
+        h.state_mut().picked = Some(super::Picked {
+            cel: "c6".into(),
+            ids,
+            cut: None,
+            more: Vec::new(),
+        });
+        h.run_steps(2);
+        h.state_mut().invoke(Cmd::NudgeRight).unwrap();
+        h.run_steps(2);
+    };
+    let at = |h: &Harness<'static, Editor>| stroke_on(h, smudge).unwrap().samples[0].pos();
+    let start = at(&h);
+    nudge(&mut h, vec![one, two]);
+    assert_eq!(at(&h).0, start.0 + 1.0, "it comes along when both lines move");
+    let count = h.state().scene.marks_of("c6").len();
+    nudge(&mut h, vec![one]);
+    assert_eq!(
+        h.state().scene.marks_of("c6").len(),
+        count + 1,
+        "moving one line copies the eraser, not the smudge"
+    );
+    assert_eq!(at(&h).0, start.0 + 1.0, "the smudge stays where it was painted");
+    assert_eq!(
+        stroke_on(&h, smudge).unwrap().on,
+        vec![two],
+        "and lets go of the line that moved"
+    );
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
 fn the_eraser_has_a_feather_slider_that_stays_and_reaches_its_strokes() {
     let path = sample("feather-eraser");
     let mut h = harness(editor(&path), vec2(1440.0, 900.0));

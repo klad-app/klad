@@ -35,7 +35,10 @@ fn edit_time() {
                     ..Default::default()
                 },
             };
-            markedit::apply(&mut current, &mut change, cel, bundle.doc.mark_ids(cel)).unwrap();
+            markedit::apply(&mut current, &mut change, cel, bundle.doc.mark_ids(cel), |id| {
+                brushes.def(id)
+            })
+            .unwrap();
             let start = Instant::now();
             let updated = replay.update(&mut raster, current.clone(), &brushes).unwrap();
             (start.elapsed().as_secs_f64() * 1000.0, updated.replayed, updated.full)
@@ -111,7 +114,10 @@ fn move_all_time() {
             ..Default::default()
         },
     };
-    markedit::apply(&mut moved, &mut change, &cel, bundle.doc.mark_ids(&cel)).unwrap();
+    markedit::apply(&mut moved, &mut change, &cel, bundle.doc.mark_ids(&cel), |id| {
+        brushes.def(id)
+    })
+    .unwrap();
     let start = Instant::now();
     let (_, in_order, _) = CelReplay::replay(w, h, moved.clone(), &brushes).unwrap();
     let ordered = start.elapsed().as_secs_f64() * 1000.0;
@@ -313,7 +319,10 @@ fn edit_kinds() {
                 ..Default::default()
             },
         };
-        markedit::apply(&mut next, &mut change, &cel, bundle.doc.mark_ids(&cel)).unwrap();
+        markedit::apply(&mut next, &mut change, &cel, bundle.doc.mark_ids(&cel), |id| {
+            brushes.def(id)
+        })
+        .unwrap();
         next
     };
     let edits: Vec<(String, Vec<klad_core::stroke::Mark>)> = vec![
@@ -387,6 +396,7 @@ fn move_growth() {
     };
     let layer = std::env::var("KLAD_EDIT_LAYER").unwrap();
     let bundle = Bundle::open(&path).unwrap();
+    let brushes = BrushSet::for_bundle(&bundle).unwrap();
     let found = bundle.doc.find_layer(&layer).unwrap();
     let cel = found.cels()[0].id.clone();
     let marks = bundle.read_marks(&found.id, &cel).unwrap();
@@ -403,7 +413,10 @@ fn move_growth() {
                 ..Default::default()
             },
         };
-        markedit::apply(&mut next, &mut change, &cel, bundle.doc.mark_ids(&cel)).unwrap();
+        markedit::apply(&mut next, &mut change, &cel, bundle.doc.mark_ids(&cel), |id| {
+            brushes.def(id)
+        })
+        .unwrap();
         let old: std::collections::BTreeSet<u32> = marks.iter().map(|m| m.id()).collect();
         let added: Vec<String> = next.iter().filter(|m| !old.contains(&m.id())).map(brush_of).collect();
         let changed = next

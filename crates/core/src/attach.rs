@@ -256,7 +256,16 @@ pub struct Followed {
     pub alone: Vec<u32>,
 }
 
-pub fn follow(marks: &mut Vec<Mark>, chosen: &[u32], ids: MarkIds) -> Followed {
+pub fn splits<'a>(stroke: &Stroke, def_of: &impl Fn(&str) -> Option<&'a BrushDef>) -> bool {
+    def_of(&stroke.brush).and_then(modifier) == Some(Modifier::Erase)
+}
+
+pub fn follow<'a>(
+    marks: &mut Vec<Mark>,
+    chosen: &[u32],
+    ids: MarkIds,
+    def_of: impl Fn(&str) -> Option<&'a BrushDef>,
+) -> Followed {
     let live: BTreeSet<u32> = marks.iter().map(Mark::id).collect();
     let picked: BTreeSet<u32> = chosen.iter().copied().collect();
     let mut next = ids.next(marks);
@@ -275,6 +284,9 @@ pub fn follow(marks: &mut Vec<Mark>, chosen: &[u32], ids: MarkIds) -> Followed {
             (_, true, ..) | (false, _, true, _) | (true, _, _, true) => {}
             (true, ..) => followed.alone.push(stroke.id),
             (false, _, _, true) => followed.moving.push(stroke.id),
+            (false, ..) if !splits(&stroke, &def_of) => {
+                stroke.on = targets.into_iter().filter(|id| !held.contains(id)).collect();
+            }
             (false, ..) => {
                 let copy = Stroke {
                     id: next,
@@ -293,7 +305,13 @@ pub fn follow(marks: &mut Vec<Mark>, chosen: &[u32], ids: MarkIds) -> Followed {
     followed
 }
 
-pub fn bend(marks: &mut Vec<Mark>, target: u32, old: &[(f32, f32)], ids: MarkIds) {
+pub fn bend<'a>(
+    marks: &mut Vec<Mark>,
+    target: u32,
+    old: &[(f32, f32)],
+    ids: MarkIds,
+    def_of: impl Fn(&str) -> Option<&'a BrushDef>,
+) {
     let Some(new) = marks
         .iter()
         .find(|m| m.id() == target)
@@ -329,6 +347,9 @@ pub fn bend(marks: &mut Vec<Mark>, target: u32, old: &[(f32, f32)], ids: MarkIds
             .collect();
         if others.is_empty() {
             bent(&mut stroke);
+            return vec![Mark::Stroke(stroke)];
+        }
+        if !splits(&stroke, &def_of) {
             return vec![Mark::Stroke(stroke)];
         }
         let mut copy = Stroke {
@@ -520,7 +541,14 @@ mod tests {
     }
 
     fn edit(marks: &mut Vec<Mark>, mut change: crate::markedit::MarkChange) -> Vec<u32> {
-        crate::markedit::apply_following(marks, &mut change, "c1", MarkIds::default()).unwrap()
+        crate::markedit::apply_following(
+            marks,
+            &mut change,
+            "c1",
+            MarkIds::default(),
+            crate::brushes::library_def,
+        )
+        .unwrap()
     }
 
     fn moved(x: f32) -> crate::markedit::MarkTransform {
@@ -571,6 +599,84 @@ mod tests {
             "a copy right after it goes with the moved line"
         );
         assert_eq!((start_x(&marks, 2), start_x(&marks, 3)), (100.0, 140.0));
+    }
+
+    fn smeared(brush: &str) -> Vec<Mark> {
+        let mut marks = crossed();
+        if let Mark::Stroke(s) = &mut marks[2] {
+            s.brush = brush.to_string();
+        }
+        marks
+    }
+
+    #[test]
+    fn a_smudge_or_blend_over_several_strokes_stays_when_some_move_and_comes_along_when_all_do() {
+        let first = vec![[0.0, 40.0], [220.0, 40.0], [220.0, 60.0], [0.0, 60.0]];
+        ["smudge", "blender"].iter().for_each(|brush| {
+            let mut marks = smeared(brush);
+            edit(
+                &mut marks,
+                crate::markedit::MarkChange::Transform {
+                    ids: vec![1],
+                    transform: moved(40.0),
+                },
+            );
+            assert_eq!(marks.len(), 3, "{brush}: no copy");
+            assert_eq!(on(&marks, 2), (3, vec![2]), "{brush}: it lets go of the moved line");
+            assert_eq!(start_x(&marks, 2), 100.0, "{brush}: it stays where it was painted");
+            assert_eq!(start_x(&marks, 0), 50.0, "{brush}: the line moved");
+            let mut marks = smeared(brush);
+            edit(
+                &mut marks,
+                crate::markedit::MarkChange::Transform {
+                    ids: vec![1, 2],
+                    transform: moved(40.0),
+                },
+            );
+            assert_eq!(
+                start_x(&marks, 2),
+                140.0,
+                "{brush}: it comes along when every line moves"
+            );
+            let mut marks = smeared(brush);
+            edit(
+                &mut marks,
+                crate::markedit::MarkChange::Lasso {
+                    polygon: first.clone(),
+                    cut: false,
+                    action: crate::markedit::LassoAction::Transform(moved(40.0)),
+                    chosen: Vec::new(),
+                },
+            );
+            assert_eq!(
+                (marks.len(), start_x(&marks, 2)),
+                (3, 100.0),
+                "{brush}: a lasso move leaves it too"
+            );
+            let mut marks = smeared(brush);
+            edit(
+                &mut marks,
+                crate::markedit::MarkChange::Set {
+                    id: 1,
+                    props: serde_json::json!({"path": "M10 50 L200 240"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+            );
+            assert_eq!(marks.len(), 3, "{brush}: bending one line copies nothing");
+            assert_eq!(on(&marks, 2), (3, vec![1, 2]), "{brush}: and it stays on both lines");
+            assert_eq!(start_x(&marks, 2), 100.0, "{brush}: unbent");
+        });
+        let mut marks = crossed();
+        edit(
+            &mut marks,
+            crate::markedit::MarkChange::Transform {
+                ids: vec![1],
+                transform: moved(40.0),
+            },
+        );
+        assert_eq!(marks.len(), 4, "an eraser still splits");
     }
 
     #[test]
@@ -624,7 +730,14 @@ mod tests {
             action: crate::markedit::LassoAction::Transform(moved(40.0)),
             chosen: Vec::new(),
         };
-        crate::markedit::apply_following(&mut marks, &mut change, "c1", MarkIds::default()).unwrap();
+        crate::markedit::apply_following(
+            &mut marks,
+            &mut change,
+            "c1",
+            MarkIds::default(),
+            crate::brushes::library_def,
+        )
+        .unwrap();
         assert_eq!(on(&marks, 3), (4, vec![1]));
         assert_eq!(start_x(&marks, 3), 140.0);
     }
@@ -639,7 +752,14 @@ mod tests {
             action: crate::markedit::LassoAction::Transform(moved(0.0)),
             chosen: Vec::new(),
         };
-        crate::markedit::apply_following(&mut marks, &mut change, "c1", MarkIds::default()).unwrap();
+        crate::markedit::apply_following(
+            &mut marks,
+            &mut change,
+            "c1",
+            MarkIds::default(),
+            crate::brushes::library_def,
+        )
+        .unwrap();
         let ids: Vec<u32> = marks.iter().map(Mark::id).collect();
         assert_eq!(
             ids,

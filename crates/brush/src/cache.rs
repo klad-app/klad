@@ -319,7 +319,14 @@ mod tests {
                 id,
                 props: serde_json::json!({ "color": colour }).as_object().unwrap().clone(),
             };
-            klad_core::markedit::apply(&mut out, &mut change, "c1", Default::default()).unwrap();
+            klad_core::markedit::apply(
+                &mut out,
+                &mut change,
+                "c1",
+                Default::default(),
+                klad_core::brushes::library_def,
+            )
+            .unwrap();
             out
         };
         let last = recolour(&all, all.len() as u32, "#2050c0");

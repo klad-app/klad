@@ -835,7 +835,14 @@ mod tests {
                     ..Default::default()
                 },
             };
-            markedit::apply(&mut marks, &mut change, "c1", Default::default()).unwrap();
+            markedit::apply(
+                &mut marks,
+                &mut change,
+                "c1",
+                Default::default(),
+                klad_core::brushes::library_def,
+            )
+            .unwrap();
             let scoped = render(&marks, &brushes);
             let biting = render(&loose(&marks), &brushes);
             let (x, y) = (400, 215);
@@ -896,7 +903,14 @@ mod tests {
                 ..Default::default()
             },
         };
-        markedit::apply(&mut marks, &mut change, "c1", Default::default()).unwrap();
+        markedit::apply(
+            &mut marks,
+            &mut change,
+            "c1",
+            Default::default(),
+            klad_core::brushes::library_def,
+        )
+        .unwrap();
         let scoped = render(&marks, &brushes);
         let below = render(&marks[..1], &brushes);
         let mut group = render(&marks[1..3], &brushes);
@@ -939,7 +953,14 @@ mod tests {
                 ..Default::default()
             },
         };
-        markedit::apply(&mut edited, &mut change, "c1", Default::default()).unwrap();
+        markedit::apply(
+            &mut edited,
+            &mut change,
+            "c1",
+            Default::default(),
+            klad_core::brushes::library_def,
+        )
+        .unwrap();
         assert!(edited.len() > marks.len(), "some erasers split");
         let updated = cel.update(&mut raster, edited.clone(), &brushes).unwrap();
         assert!(!updated.full);
@@ -982,7 +1003,14 @@ mod tests {
                 ..Default::default()
             },
         };
-        markedit::apply(&mut marks, &mut change, "c1", Default::default()).unwrap();
+        markedit::apply(
+            &mut marks,
+            &mut change,
+            "c1",
+            Default::default(),
+            klad_core::brushes::library_def,
+        )
+        .unwrap();
         let drawn = render(&marks, &brushes);
         assert!(
             pixel(&drawn, 300, 192)[3] > 0.99,
@@ -993,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blend_across_an_edge_goes_with_the_figure_and_blends_where_it_lands() {
+    fn a_blend_across_an_edge_stays_where_it_was_painted_when_the_figure_moves() {
         let brushes = set();
         let mut marks = attached(
             vec![
@@ -1023,23 +1051,39 @@ mod tests {
                 ..Default::default()
             },
         };
-        markedit::apply(&mut marks, &mut change, "c1", Default::default()).unwrap();
+        markedit::apply(
+            &mut marks,
+            &mut change,
+            "c1",
+            Default::default(),
+            klad_core::brushes::library_def,
+        )
+        .unwrap();
         assert_eq!(
             marks
                 .iter()
                 .filter_map(Mark::as_stroke)
                 .map(|s| (s.id, s.on.clone()))
                 .collect::<Vec<_>>(),
-            vec![(1, vec![]), (2, vec![]), (3, vec![1]), (4, vec![2])]
+            vec![(1, vec![]), (2, vec![]), (3, vec![1])],
+            "no copy: the blend lets go of the figure that moved"
         );
         let with = render(&marks, &brushes);
-        let without = render(&marks[..3], &brushes);
-        let most = (555..610)
-            .map(|x| (pixel(&with, x, 250)[2] - pixel(&without, x, 250)[2]).abs())
-            .fold(0.0f32, f32::max);
+        let without = render(&marks[..2], &brushes);
+        let change = |from: usize, to: usize| {
+            (from..to)
+                .map(|x| (pixel(&with, x, 250)[2] - pixel(&without, x, 250)[2]).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert_eq!(
+            marks[2].as_stroke().unwrap().samples[0].pos(),
+            (280.0, 220.0),
+            "it stays where it was painted"
+        );
         assert!(
-            most > 0.02,
-            "the figure's copy of the blend softens its new edge: {most}"
+            change(555, 610) < 1e-4,
+            "and leaves the figure's new edge alone: {}",
+            change(555, 610)
         );
     }
 
@@ -1075,7 +1119,14 @@ mod tests {
                     ..Default::default()
                 },
             };
-            markedit::apply(&mut marks, &mut change, "c1", Default::default()).unwrap();
+            markedit::apply(
+                &mut marks,
+                &mut change,
+                "c1",
+                Default::default(),
+                klad_core::brushes::library_def,
+            )
+            .unwrap();
             pixel(&render(&marks, &brushes), 400, 215)[3]
         };
         assert_eq!(build(false), 1.0);
