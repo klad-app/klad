@@ -164,6 +164,12 @@ just audit      # licences, RustSec advisories, sources, and the notices are cur
 just samples    # build the sample drawings
 ```
 
+## Contributors
+
+Thanks to the people who send in fixes and bug reports. `CONTRIBUTING.md` says how to send a change.
+
+[![Contributor: ASIXicle](https://img.shields.io/badge/contributor-ASIXicle-40c4ff?logo=github&logoColor=white)](https://github.com/ASIXicle)
+
 ## Licence
 
 klad is source-available, not open source, copyright Indicode.
