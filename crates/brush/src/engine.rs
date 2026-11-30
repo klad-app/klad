@@ -1,8 +1,9 @@
 use crate::brush::{Angle, Brush, BrushSet, StrokeBlend, Texture, Tip, smoothstep, speed_amount, tilt_amount};
 use crate::cut;
-use crate::tiles::{Mode, Raster, StrokeBuffer, TILE, Tiles};
+use crate::tiles::{Mode, Raster, StrokeBuffer, TILE, TileGrid, Tiles};
 use anyhow::Result;
 use half::f16;
+use half::slice::HalfFloatSliceExt;
 use klad_core::brushes::PaintDef;
 use klad_core::color::Rgba;
 use klad_core::cut::Cut;
@@ -11,7 +12,7 @@ use klad_core::stroke::{Mark, Sample, Stroke};
 use rayon::prelude::*;
 use std::ops::Range;
 
-const REPLACE_SPLIT: usize = 4096;
+const REPLACE_SPLIT: usize = 1 << 14;
 const STROKE_SPLIT: usize = 1 << 16;
 const BAND: usize = 16;
 const QUEUE: usize = 2048;
@@ -94,6 +95,7 @@ pub struct StrokePainter {
     fringe: Option<Fringe>,
     queue: Option<Vec<Dab>>,
     split: usize,
+    smear: Smear,
 }
 
 const STROKE_COLOUR_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -153,6 +155,7 @@ impl StrokePainter {
                 .then(|| Fringe::new(stroke.seed ^ 0x2c1b_3c6d, stroke.size, brush.def.fringe)),
             queue: None,
             split: usize::MAX,
+            smear: Smear::default(),
         }
     }
 
@@ -415,10 +418,18 @@ impl StrokePainter {
                 under,
                 Replace::Smudge(shift),
                 strength,
+                &mut self.smear,
             ),
-            Some(PaintDef::Blend { strength }) => {
-                stamp_replace(buffer, &self.brush, dab, fringe, under, Replace::Blend, strength)
-            }
+            Some(PaintDef::Blend { strength }) => stamp_replace(
+                buffer,
+                &self.brush,
+                dab,
+                fringe,
+                under,
+                Replace::Blend,
+                strength,
+                &mut self.smear,
+            ),
             _ => match self.queue.as_mut() {
                 Some(queue) => {
                     queue.push(dab);
@@ -1088,6 +1099,210 @@ fn row_slices(s: Option<&mut [f32]>, width: usize, rows: Range<usize>) -> Vec<Op
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Smeared {
+    colour: [f32; 4],
+    height: f32,
+    hit: bool,
+}
+
+#[derive(Default)]
+struct Smear {
+    colour: Vec<[f32; 4]>,
+    heights: Vec<f32>,
+    out: Vec<Smeared>,
+    tiles: Vec<((usize, usize), usize, [usize; 4])>,
+    wanted: Vec<bool>,
+}
+
+fn grown<T: Clone>(v: &mut Vec<T>, n: usize, fill: T) -> &mut [T] {
+    if v.len() < n {
+        v.resize(n, fill);
+    }
+    &mut v[..n]
+}
+
+fn by_rows<T: Send>(parallel: bool, width: usize, rows: &mut [T], f: impl Fn(usize, &mut [T]) + Sync + Send) {
+    match parallel {
+        true => rows.par_chunks_mut(width).enumerate().for_each(|(j, r)| f(j, r)),
+        false => rows.chunks_mut(width).enumerate().for_each(|(j, r)| f(j, r)),
+    }
+}
+
+fn pieces(
+    grid: &TileGrid<f32, 1>,
+    (left, y): (i64, i64),
+    span: usize,
+) -> (Range<usize>, impl Iterator<Item = (usize, Range<usize>, usize)> + use<>) {
+    let (width, tall, span64) = (grid.width as i64, grid.height as i64, span as i64);
+    let (from, to) = match y >= 0 && y < tall {
+        true => (left.clamp(0, width), (left + span64).clamp(0, width)),
+        false => (0, 0),
+    };
+    let some = from < to;
+    let inside = match some {
+        true => (from - left).clamp(0, span64) as usize..(to - left).clamp(0, span64) as usize,
+        false => 0..0,
+    };
+    let (from, to, y, cols) = (from as usize, to as usize, y.max(0) as usize, grid.cols);
+    let row = (y % TILE) * TILE;
+    let columns = match some {
+        true => from / TILE..(to - 1) / TILE + 1,
+        false => 0..0,
+    };
+    let tiles = columns.map(move |tx| {
+        let (start, end) = (from.max(tx * TILE), to.min(tx * TILE + TILE));
+        (
+            (y / TILE) * cols + tx,
+            row + start % TILE..row + (end - 1) % TILE + 1,
+            (start as i64 - left) as usize,
+        )
+    });
+    (inside, tiles)
+}
+
+fn read_colours(buffer: &StrokeBuffer, under: Option<&Raster>, at: (i64, i64), out: &mut [[f32; 4]]) {
+    let (inside, tiles) = pieces(buffer.grid(), at, out.len());
+    out[..inside.start].fill([0.0; 4]);
+    out[inside.end..].fill([0.0; 4]);
+    let replace = buffer.mode == Mode::Replace;
+    tiles.for_each(|(index, px, at)| {
+        let out = &mut out[at..at + px.len()];
+        match under.and_then(|r| r.at(index)) {
+            Some(t) => t[px.start * 4..px.end * 4].convert_to_f32_slice(out.as_flattened_mut()),
+            None => out.fill([0.0; 4]),
+        }
+        if let (Some(c), Some(p)) = (buffer.coverage(index).filter(|_| replace), buffer.paint(index)) {
+            out.iter_mut()
+                .zip(px)
+                .filter(|(_, px)| c[*px] > 0.0)
+                .for_each(|(o, px)| *o = [p[px * 4], p[px * 4 + 1], p[px * 4 + 2], p[px * 4 + 3]]);
+        }
+    });
+}
+
+fn read_heights(buffer: &StrokeBuffer, under: Option<&Raster>, at: (i64, i64), out: &mut [f32]) {
+    let (inside, tiles) = pieces(buffer.grid(), at, out.len());
+    out[..inside.start].fill(0.0);
+    out[inside.end..].fill(0.0);
+    let replace = buffer.mode == Mode::Replace;
+    tiles.for_each(|(index, px, at)| {
+        let out = &mut out[at..at + px.len()];
+        match under.and_then(|r| r.height_tile(index)) {
+            Some(t) => t[px.clone()].convert_to_f32_slice(out),
+            None => out.fill(0.0),
+        }
+        if let (Some(c), Some(l)) = (buffer.coverage(index).filter(|_| replace), buffer.lift(index)) {
+            out.iter_mut()
+                .zip(px)
+                .filter(|(_, px)| c[*px] > 0.0)
+                .for_each(|(o, px)| *o = l[px]);
+        }
+    });
+}
+
+struct Window<'a> {
+    left: i64,
+    top: i64,
+    width: u64,
+    height: u64,
+    colour: &'a [[f32; 4]],
+    heights: &'a [f32],
+    lifting: bool,
+    buffer: &'a StrokeBuffer,
+    under: Option<&'a Raster>,
+}
+
+impl Window<'_> {
+    #[inline(always)]
+    fn at(&self, x: i64, y: i64) -> ([f32; 4], f32) {
+        let (i, j) = ((x - self.left) as u64, (y - self.top) as u64);
+        match (i < self.width && j < self.height, self.lifting) {
+            (true, false) => (self.colour[(j * self.width + i) as usize], 0.0),
+            (true, true) => {
+                let k = (j * self.width + i) as usize;
+                (self.colour[k], self.heights[k])
+            }
+            (false, false) => (state_at(self.buffer, self.under, x, y), 0.0),
+            (false, true) => (
+                state_at(self.buffer, self.under, x, y),
+                height_at(self.buffer, self.under, x, y),
+            ),
+        }
+    }
+}
+
+fn reads_of(how: &Replace, area: &Area) -> [i64; 4] {
+    let own = [area.x0, area.y0, area.x1, area.y1].map(|v| v as i64);
+    let [x0, y0, x1, y1] = own;
+    let wide = match *how {
+        Replace::Smudge((dx, dy)) => [
+            x0 + ((-dx).floor() as i64 - 1).min(0),
+            y0 + ((-dy).floor() as i64 - 1).min(0),
+            x1 + ((-dx).ceil() as i64 + 1).max(0),
+            y1 + ((-dy).ceil() as i64 + 1).max(0),
+        ],
+        Replace::Blend => {
+            let m = (area.radius * 0.3).max(1.0).ceil() as i64 + 1;
+            [x0 - m, y0 - m, x1 + m, y1 + m]
+        }
+    };
+    let size = |r: [i64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+    match size(wide) <= 4 * size(own) + 4096 {
+        true => wide,
+        false => own,
+    }
+}
+
+fn hits_in(out: &[Smeared], area: &Area, (tx, ty): (usize, usize)) -> Option<((usize, usize), [usize; 4])> {
+    let Area { x0, y0, x1, y1, .. } = *area;
+    let w = x1 - x0;
+    let (lx0, lx1) = (x0.max(tx * TILE), x1.min(tx * TILE + TILE));
+    (y0.max(ty * TILE)..y1.min(ty * TILE + TILE)).fold(None, |found, y| {
+        let row = &out[(y - y0) * w + lx0 - x0..(y - y0) * w + lx1 - x0];
+        let (Some(a), Some(b)) = (row.iter().position(|o| o.hit), row.iter().rposition(|o| o.hit)) else {
+            return found;
+        };
+        let (first_x, last_x) = (lx0 + a, lx0 + b);
+        let (a, b, ly) = (first_x - tx * TILE, last_x + 1 - tx * TILE, y - ty * TILE);
+        Some(match found {
+            None => ((y, first_x), [a, ly, b, ly + 1]),
+            Some((first, r)) => (first, [r[0].min(a), r[1], r[2].max(b), ly + 1]),
+        })
+    })
+}
+
+fn put(tiles: Tiles, (ox, oy): (usize, usize), rect: [usize; 4], out: &[Smeared], area: &Area) {
+    let Tiles {
+        coverage,
+        mut paint,
+        mut lift,
+        mut ridge,
+    } = tiles;
+    let w = area.x1 - area.x0;
+    (rect[1]..rect[3]).for_each(|ly| {
+        let from = (oy + ly - area.y0) * w + ox + rect[0] - area.x0;
+        out[from..from + rect[2] - rect[0]]
+            .iter()
+            .zip(rect[0]..rect[2])
+            .filter(|(o, _)| o.hit)
+            .for_each(|(o, lx)| {
+                let at = ly * TILE + lx;
+                coverage[at] = 1.0;
+                if let Some(paint) = paint.as_deref_mut() {
+                    paint[at * 4..at * 4 + 4].copy_from_slice(&o.colour);
+                }
+                if let Some(lift) = lift.as_deref_mut() {
+                    lift[at] = o.height;
+                }
+                if let Some(ridge) = ridge.as_deref_mut() {
+                    ridge[at] = 1.0;
+                }
+            });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stamp_replace(
     buffer: &mut StrokeBuffer,
     brush: &Brush,
@@ -1096,8 +1311,15 @@ fn stamp_replace(
     under: Option<&Raster>,
     how: Replace,
     strength: f32,
+    smear: &mut Smear,
 ) {
-    let Some(Area {
+    let Some(area) = area(buffer, &dab) else {
+        return;
+    };
+    if let Replace::Smudge((0.0, 0.0)) = how {
+        return;
+    }
+    let Area {
         x0,
         y0,
         x1,
@@ -1105,27 +1327,64 @@ fn stamp_replace(
         radius,
         flow,
         reach2,
-    }) = area(buffer, &dab)
-    else {
-        return;
-    };
-    if let Replace::Smudge((0.0, 0.0)) = how {
-        return;
-    }
+    } = area;
     let (sin, cos) = (libm::sinf(dab.angle), libm::cosf(dab.angle));
     let (inv_radius, inv_round) = (1.0 / radius, 1.0 / brush.def.roundness);
-    let cols = buffer.grid().cols;
-    let lifting = buffer.lifting;
-    let pixel = |x: usize, y: usize| -> Option<(usize, usize, [f32; 4], f32)> {
-        {
-            let (px, py) = (x as f32 + 0.5 - dab.cx, y as f32 + 0.5 - dab.cy);
+    let (cols, lifting) = (buffer.grid().cols, buffer.lifting);
+    let w = x1 - x0;
+    let parallel = w * (y1 - y0) >= split_from(REPLACE_SPLIT);
+    let [left, top, right, bottom] = reads_of(&how, &area);
+    let (rw, rh) = ((right - left) as usize, (bottom - top) as usize);
+    let Smear {
+        colour,
+        heights,
+        out,
+        tiles,
+        wanted,
+    } = smear;
+    let source: &StrokeBuffer = buffer;
+    let colour = grown(colour, rw * rh, [0.0; 4]);
+    by_rows(parallel, rw, colour, |j, row| {
+        read_colours(source, under, (left, top + j as i64), row)
+    });
+    let heights: &[f32] = match lifting {
+        true => {
+            let heights = grown(heights, rw * rh, 0.0);
+            by_rows(parallel, rw, heights, |j, row| {
+                read_heights(source, under, (left, top + j as i64), row)
+            });
+            &heights[..]
+        }
+        false => &[],
+    };
+    let window = Window {
+        left,
+        top,
+        width: rw as u64,
+        height: rh as u64,
+        colour,
+        heights,
+        lifting,
+        buffer: source,
+        under,
+    };
+    let out = grown(out, w * (y1 - y0), Smeared::default());
+    by_rows(parallel, w, out, |j, row| {
+        let y = y0 + j;
+        let py = y as f32 + 0.5 - dab.cy;
+        row.iter_mut().zip(x0..x1).for_each(|(o, x)| {
+            o.hit = false;
+            if !source.allowed((y / TILE) * cols + x / TILE) {
+                return;
+            }
+            let px = x as f32 + 0.5 - dab.cx;
             let (u, v, d2) = fringed(
                 (px * cos + py * sin) * inv_radius,
                 (py * cos - px * sin) * inv_round * inv_radius,
                 fringe.map(|f| f.reach(&dab, px, py, radius)),
             );
             if d2 >= reach2 {
-                return None;
+                return;
             }
             let mut a = tip_value(&brush.tip, u, v, d2, radius, dab.pick) * flow;
             if dab.count > 0 {
@@ -1136,76 +1395,62 @@ fn stamp_replace(
             }
             let a = (a * strength * dab.cap).min(1.0);
             if a <= 0.0 {
-                return None;
+                return;
             }
-            let state = |x: i64, y: i64| {
-                let s = state_at(buffer, under, x, y);
-                let h = match lifting {
-                    true => height_at(buffer, under, x, y),
-                    false => 0.0,
-                };
-                [s[0], s[1], s[2], s[3], h]
-            };
-            let here = state(x as i64, y as i64);
-            let from = match how {
-                Replace::Smudge((dx, dy)) => state((x as f32 - dx).round() as i64, (y as f32 - dy).round() as i64),
+            let (here, here_height) = window.at(x as i64, y as i64);
+            let (from, from_height) = match how {
+                Replace::Smudge((dx, dy)) => window.at((x as f32 - dx).round() as i64, (y as f32 - dy).round() as i64),
                 Replace::Blend => {
                     let reach = (radius * 0.3).max(1.0);
-                    let sum = RING.iter().fold(here, |acc, (dx, dy)| {
-                        let s = state(
+                    let (sum, sum_height) = RING.iter().fold((here, here_height), |(acc, h), (dx, dy)| {
+                        let (s, sh) = window.at(
                             (x as f32 + dx * reach).round() as i64,
                             (y as f32 + dy * reach).round() as i64,
                         );
-                        std::array::from_fn(|c| acc[c] + s[c])
+                        (std::array::from_fn(|c| acc[c] + s[c]), h + sh)
                     });
-                    sum.map(|v| v / (RING.len() + 1) as f32)
+                    let n = (RING.len() + 1) as f32;
+                    (sum.map(|v| v / n), sum_height / n)
                 }
             };
-            let next: [f32; 5] = std::array::from_fn(|c| here[c] + (from[c] - here[c]) * a);
-            Some((x, y, [next[0], next[1], next[2], next[3]], next[4]))
-        }
-    };
-    let row = |y: usize| -> Vec<(usize, usize, [f32; 4], f32)> {
-        (x0..x1)
-            .filter(|&x| buffer.allowed((y / TILE) * cols + x / TILE))
-            .filter_map(|x| pixel(x, y))
-            .collect()
-    };
-    let changes: Vec<(usize, usize, [f32; 4], f32)> = match (y1 - y0) * (x1 - x0) >= split_from(REPLACE_SPLIT) {
-        true => (y0..y1).into_par_iter().flat_map_iter(row).collect(),
-        false => (y0..y1).flat_map(row).collect(),
-    };
-    let groups = changes.iter().enumerate().fold(
-        Vec::<(usize, [usize; 4], Vec<usize>)>::new(),
-        |mut groups, (k, &(x, y, _, _))| {
-            let (index, lx, ly) = ((y / TILE) * cols + x / TILE, x % TILE, y % TILE);
-            match groups.iter_mut().find(|g| g.0 == index) {
-                Some(g) => {
-                    g.1 = [g.1[0].min(lx), g.1[1].min(ly), g.1[2].max(lx + 1), g.1[3].max(ly + 1)];
-                    g.2.push(k);
-                }
-                None => groups.push((index, [lx, ly, lx + 1, ly + 1], vec![k])),
-            }
-            groups
-        },
-    );
-    groups.into_iter().for_each(|(index, rect, members)| {
-        let mut tiles = buffer.tiles_mut(index, rect);
-        members.into_iter().for_each(|k| {
-            let (x, y, value, height) = changes[k];
-            let at = (y % TILE) * TILE + x % TILE;
-            tiles.coverage[at] = 1.0;
-            if let Some(paint) = tiles.paint.as_deref_mut() {
-                paint[at * 4..at * 4 + 4].copy_from_slice(&value);
-            }
-            if let Some(lift) = tiles.lift.as_deref_mut() {
-                lift[at] = height;
-            }
-            if let Some(ridge) = tiles.ridge.as_deref_mut() {
-                ridge[at] = 1.0;
-            }
-        });
+            *o = Smeared {
+                colour: std::array::from_fn(|c| here[c] + (from[c] - here[c]) * a),
+                height: here_height + (from_height - here_height) * a,
+                hit: true,
+            };
+        })
     });
+    let out: &[Smeared] = out;
+    tiles.clear();
+    let (txs, tys) = (x0 / TILE..=(x1 - 1) / TILE, y0 / TILE..=(y1 - 1) / TILE);
+    let found =
+        |(tx, ty): (usize, usize)| hits_in(out, &area, (tx, ty)).map(|(first, rect)| (first, ty * cols + tx, rect));
+    let all = tys.flat_map(|ty| txs.clone().map(move |tx| (tx, ty)));
+    match parallel {
+        true => tiles.par_extend(all.collect::<Vec<_>>().into_par_iter().filter_map(found)),
+        false => tiles.extend(all.filter_map(found)),
+    }
+    tiles.sort_unstable_by_key(|t| t.0);
+    let origin = |index: usize| ((index % cols) * TILE, (index / cols) * TILE);
+    match parallel && tiles.len() > 1 {
+        false => tiles
+            .iter()
+            .for_each(|&(_, index, rect)| put(buffer.tiles_mut(index, rect), origin(index), rect, out, &area)),
+        true => {
+            let wanted = grown(wanted, cols * buffer.grid().rows, false);
+            tiles.iter().for_each(|&(_, index, rect)| {
+                buffer.tiles_mut(index, rect);
+                wanted[index] = true;
+            });
+            let rects: &[_] = tiles;
+            buffer.tiles_of(wanted).into_par_iter().for_each(|(index, t)| {
+                if let Some(&(_, _, rect)) = rects.iter().find(|r| r.1 == index) {
+                    put(t, origin(index), rect, out, &area)
+                }
+            });
+            tiles.iter().for_each(|&(_, index, _)| wanted[index] = false);
+        }
+    }
 }
 
 pub fn blend_coverage(target: &mut [f16], coverage: &[f32], color: Rgba, opacity: f32, blend: StrokeBlend) {
@@ -1549,6 +1794,7 @@ pub fn replay(width: u32, height: u32, marks: &[Mark], brushes: &BrushSet) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use klad_core::brushes::BrushDef;
     use klad_core::stroke::marks;
     use klad_core::synth::Synth;
 
@@ -1620,6 +1866,240 @@ mod tests {
             longest > 2 * QUEUE,
             "a stroke flushes its queue on the way: {longest} dabs"
         );
+    }
+
+    #[test]
+    fn smudge_and_blend_dabs_give_the_pixels_of_reading_and_writing_one_pixel_at_a_time() {
+        let brushes = BrushSet::presets();
+        let (w, h) = (700u32, 600u32);
+        let under = replay(
+            w,
+            h,
+            &[
+                coloured("oil-load", 90.0, (30.0, 80.0), (650.0, 520.0), [0.8, 0.6, 0.2, 1.0], 1).into(),
+                coloured("ink", 70.0, (680.0, 40.0), (60.0, 560.0), [0.1, 0.3, 0.9, 0.7], 2).into(),
+                coloured("oil-load", 50.0, (20.0, 300.0), (690.0, 280.0), [0.2, 0.7, 0.3, 1.0], 3).into(),
+            ],
+            &brushes,
+        )
+        .unwrap()
+        .raster;
+        assert!(under.has_height());
+        let find = |test: &dyn Fn(&BrushDef) -> bool| brushes.defs().find(|(_, d)| test(d)).unwrap().1.clone();
+        let with = |mut def: BrushDef, paint: PaintDef| {
+            def.paint = Some(paint);
+            def
+        };
+        let smudge = PaintDef::Smudge { strength: 0.8 };
+        let blend = PaintDef::Blend { strength: 0.5 };
+        let defs = [
+            brushes.get("smudge").unwrap().def.clone(),
+            brushes.get("blender").unwrap().def.clone(),
+            with(find(&|d| d.grain.is_some()), smudge),
+            with(find(&|d| d.dual.is_some()), blend),
+            with(
+                find(&|d| !matches!(d.tip, klad_core::brushes::TipDef::Round { .. })),
+                smudge,
+            ),
+        ];
+        let probe = StrokeBuffer::new(w, h);
+        let (cols, rows) = (probe.grid().cols, probe.grid().rows);
+        let checker: Vec<bool> = (0..cols * rows).map(|i| (i % cols + i / cols) % 2 == 0).collect();
+        let bits = |s: Option<&[f32]>| s.map(|s| s.iter().map(|v| v.to_bits()).collect::<Vec<u32>>());
+        let path = |i: usize| {
+            (
+                -30.0 + 47.3 * i as f32,
+                20.0 + 41.9 * i as f32 + 30.0 * (i as f32 * 0.7).sin(),
+            )
+        };
+        [None, Some(checker)].into_iter().for_each(|mask| {
+            [false, true].into_iter().for_each(|lifting| {
+                defs.iter().enumerate().for_each(|(n, def)| {
+                    let brush = Brush::from_def(def);
+                    let fringe = (n == 0).then(|| Fringe::new(7, 60.0, 0.6));
+                    [0.4, 6.0, 70.0].into_iter().for_each(|radius| {
+                        let fresh = || {
+                            let mut b = StrokeBuffer::new(w, h);
+                            b.set_mask(mask.clone());
+                            b.mode = Mode::Replace;
+                            b.lifting = lifting;
+                            b.body = if lifting { 0.5 } else { 0.0 };
+                            b
+                        };
+                        let (mut one, mut many, mut smear) = (fresh(), fresh(), Smear::default());
+                        (0..10).for_each(|i| {
+                            let ((cx, cy), (px, py)) = (path(i), path(i.max(1) - 1));
+                            let dab = || Dab {
+                                cx,
+                                cy,
+                                radius,
+                                angle: 0.3 * i as f32,
+                                flow: 0.9,
+                                cap: 0.95,
+                                p: 0.7,
+                                dual: std::array::from_fn(|k| [k as f32 * 0.1, -0.2, 0.5 * k as f32]),
+                                count: if def.dual.is_some() { 3 } else { 0 },
+                                color: None,
+                                lift: None,
+                                pick: i,
+                                heading: 0.8,
+                                along: 10.0 * i as f32,
+                            };
+                            let how = || match def.paint {
+                                Some(PaintDef::Blend { .. }) => Replace::Blend,
+                                _ => Replace::Smudge((cx - px, cy - py)),
+                            };
+                            let strength = match def.paint {
+                                Some(PaintDef::Smudge { strength } | PaintDef::Blend { strength }) => strength,
+                                _ => unreachable!(),
+                            };
+                            by_pixel(&mut one, &brush, dab(), fringe.as_ref(), Some(&under), how(), strength);
+                            stamp_replace(
+                                &mut many,
+                                &brush,
+                                dab(),
+                                fringe.as_ref(),
+                                Some(&under),
+                                how(),
+                                strength,
+                                &mut smear,
+                            );
+                            let what = format!("brush {n}, radius {radius}, lifting {lifting}, dab {i}");
+                            assert_eq!(one.touched(), many.touched(), "{what}: touched tiles");
+                            one.touched().iter().for_each(|&t| {
+                                assert_eq!(one.rect(t), many.rect(t), "{what}: rect of tile {t}");
+                                assert_eq!(bits(one.coverage(t)), bits(many.coverage(t)), "{what}: coverage of {t}");
+                                assert_eq!(bits(one.paint(t)), bits(many.paint(t)), "{what}: paint of {t}");
+                                assert_eq!(bits(one.lift(t)), bits(many.lift(t)), "{what}: lift of {t}");
+                                assert_eq!(bits(one.ridge(t)), bits(many.ridge(t)), "{what}: ridge of {t}");
+                            });
+                            assert_eq!(one.take_dirty(), many.take_dirty(), "{what}: dirty tiles");
+                        });
+                        assert!(!many.touched().is_empty(), "radius {radius} smudged something");
+                    });
+                });
+            });
+        });
+    }
+
+    fn by_pixel(
+        buffer: &mut StrokeBuffer,
+        brush: &Brush,
+        dab: Dab,
+        fringe: Option<&Fringe>,
+        under: Option<&Raster>,
+        how: Replace,
+        strength: f32,
+    ) {
+        let Some(Area {
+            x0,
+            y0,
+            x1,
+            y1,
+            radius,
+            flow,
+            reach2,
+        }) = area(buffer, &dab)
+        else {
+            return;
+        };
+        if let Replace::Smudge((0.0, 0.0)) = how {
+            return;
+        }
+        let (sin, cos) = (libm::sinf(dab.angle), libm::cosf(dab.angle));
+        let (inv_radius, inv_round) = (1.0 / radius, 1.0 / brush.def.roundness);
+        let cols = buffer.grid().cols;
+        let lifting = buffer.lifting;
+        let pixel = |x: usize, y: usize| -> Option<(usize, usize, [f32; 4], f32)> {
+            {
+                let (px, py) = (x as f32 + 0.5 - dab.cx, y as f32 + 0.5 - dab.cy);
+                let (u, v, d2) = fringed(
+                    (px * cos + py * sin) * inv_radius,
+                    (py * cos - px * sin) * inv_round * inv_radius,
+                    fringe.map(|f| f.reach(&dab, px, py, radius)),
+                );
+                if d2 >= reach2 {
+                    return None;
+                }
+                let mut a = tip_value(&brush.tip, u, v, d2, radius, dab.pick) * flow;
+                if dab.count > 0 {
+                    a *= dual_value(brush, &dab, u, v, radius);
+                }
+                if let Some(texture) = &brush.grain {
+                    a = (a - texture_value(texture, x, y, dab.p)).max(0.0);
+                }
+                let a = (a * strength * dab.cap).min(1.0);
+                if a <= 0.0 {
+                    return None;
+                }
+                let state = |x: i64, y: i64| {
+                    let s = state_at(buffer, under, x, y);
+                    let h = match lifting {
+                        true => height_at(buffer, under, x, y),
+                        false => 0.0,
+                    };
+                    [s[0], s[1], s[2], s[3], h]
+                };
+                let here = state(x as i64, y as i64);
+                let from = match how {
+                    Replace::Smudge((dx, dy)) => state((x as f32 - dx).round() as i64, (y as f32 - dy).round() as i64),
+                    Replace::Blend => {
+                        let reach = (radius * 0.3).max(1.0);
+                        let sum = RING.iter().fold(here, |acc, (dx, dy)| {
+                            let s = state(
+                                (x as f32 + dx * reach).round() as i64,
+                                (y as f32 + dy * reach).round() as i64,
+                            );
+                            std::array::from_fn(|c| acc[c] + s[c])
+                        });
+                        sum.map(|v| v / (RING.len() + 1) as f32)
+                    }
+                };
+                let next: [f32; 5] = std::array::from_fn(|c| here[c] + (from[c] - here[c]) * a);
+                Some((x, y, [next[0], next[1], next[2], next[3]], next[4]))
+            }
+        };
+        let row = |y: usize| -> Vec<(usize, usize, [f32; 4], f32)> {
+            (x0..x1)
+                .filter(|&x| buffer.allowed((y / TILE) * cols + x / TILE))
+                .filter_map(|x| pixel(x, y))
+                .collect()
+        };
+        let changes: Vec<(usize, usize, [f32; 4], f32)> = match (y1 - y0) * (x1 - x0) >= split_from(REPLACE_SPLIT) {
+            true => (y0..y1).into_par_iter().flat_map_iter(row).collect(),
+            false => (y0..y1).flat_map(row).collect(),
+        };
+        let groups = changes.iter().enumerate().fold(
+            Vec::<(usize, [usize; 4], Vec<usize>)>::new(),
+            |mut groups, (k, &(x, y, _, _))| {
+                let (index, lx, ly) = ((y / TILE) * cols + x / TILE, x % TILE, y % TILE);
+                match groups.iter_mut().find(|g| g.0 == index) {
+                    Some(g) => {
+                        g.1 = [g.1[0].min(lx), g.1[1].min(ly), g.1[2].max(lx + 1), g.1[3].max(ly + 1)];
+                        g.2.push(k);
+                    }
+                    None => groups.push((index, [lx, ly, lx + 1, ly + 1], vec![k])),
+                }
+                groups
+            },
+        );
+        groups.into_iter().for_each(|(index, rect, members)| {
+            let mut tiles = buffer.tiles_mut(index, rect);
+            members.into_iter().for_each(|k| {
+                let (x, y, value, height) = changes[k];
+                let at = (y % TILE) * TILE + x % TILE;
+                tiles.coverage[at] = 1.0;
+                if let Some(paint) = tiles.paint.as_deref_mut() {
+                    paint[at * 4..at * 4 + 4].copy_from_slice(&value);
+                }
+                if let Some(lift) = tiles.lift.as_deref_mut() {
+                    lift[at] = height;
+                }
+                if let Some(ridge) = tiles.ridge.as_deref_mut() {
+                    ridge[at] = 1.0;
+                }
+            });
+        });
     }
 
     fn alpha(raster: &Raster, x: usize, y: usize) -> f32 {
