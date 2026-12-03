@@ -20,9 +20,12 @@ fn edit_time() {
     let start = Instant::now();
     let (mut replay, mut raster, _) = CelReplay::replay(w, h, marks.clone(), &brushes).unwrap();
     println!(
-        "replay in order: {:.0} ms for {} marks",
+        "replay in order: {:.0} ms for {} marks, snapshots {} at {:.1} MB ({:.1} MB of it erasers)",
         start.elapsed().as_secs_f64() * 1000.0,
-        marks.len()
+        marks.len(),
+        replay.checkpoints().len(),
+        replay.checkpoint_bytes() as f64 / (1 << 20) as f64,
+        replay.share_bytes() as f64 / (1 << 20) as f64
     );
     let mut current = marks;
     let times: Vec<(f64, usize, bool)> = [6.0f32, -6.0, 6.0, -6.0, 6.0]
@@ -519,5 +522,97 @@ fn reopen_first() {
         start.elapsed().as_secs_f64() * 1000.0,
         done.replayed,
         load.replay.checkpoints().iter().rev().take(4).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+#[ignore]
+fn cli_edit_time() {
+    let Ok(path) = std::env::var("KLAD_EDIT_BUNDLE") else {
+        eprintln!("set KLAD_EDIT_BUNDLE (a copy: it is written), KLAD_EDIT_LAYER and KLAD_EDIT_MARK");
+        return;
+    };
+    let layer = std::env::var("KLAD_EDIT_LAYER").unwrap();
+    let mark = std::env::var("KLAD_EDIT_MARK").unwrap();
+    let (cel, id) = markedit::parse_address(&mark).unwrap();
+    let bundle = Bundle::open(&path).unwrap();
+    let brushes = BrushSet::for_bundle(&bundle).unwrap();
+    let found = bundle.doc.find_layer(&layer).unwrap().id.clone();
+    let cache = klad_brush::cache::CelCache::new(&bundle, &brushes, klad_brush::cache::Write::Always);
+    let start = Instant::now();
+    let first = cache.load(&bundle, &brushes, &found, cel, true).unwrap();
+    println!(
+        "first load {:?} in {:.0} ms",
+        first.how,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    let mut current = bundle.read_marks(&found, cel).unwrap();
+    let times: Vec<(f64, String)> = [6.0f32, -6.0, 6.0, -6.0, 6.0]
+        .iter()
+        .map(|dx| {
+            let mut change = MarkChange::Transform {
+                ids: vec![id],
+                transform: MarkTransform {
+                    x: *dx,
+                    ..Default::default()
+                },
+            };
+            markedit::apply(&mut current, &mut change, cel, bundle.doc.mark_ids(cel), |id| {
+                brushes.def(id)
+            })
+            .unwrap();
+            bundle.write_marks(&found, cel, &current).unwrap();
+            let start = Instant::now();
+            let load = cache.load(&bundle, &brushes, &found, cel, true).unwrap();
+            (start.elapsed().as_secs_f64() * 1000.0, format!("{:?}", load.how))
+        })
+        .collect();
+    let mut ms: Vec<f64> = times.iter().map(|t| t.0).collect();
+    ms.sort_by(f64::total_cmp);
+    println!(
+        "as the CLI, move {mark} by 6 px and keep the cache: median {:.1} ms, {}",
+        ms[ms.len() / 2],
+        times[1].1
+    );
+}
+
+#[test]
+#[ignore]
+fn snapshot_io_time() {
+    let Ok(path) = std::env::var("KLAD_EDIT_BUNDLE") else {
+        eprintln!("set KLAD_EDIT_BUNDLE and KLAD_EDIT_LAYER");
+        return;
+    };
+    let layer = std::env::var("KLAD_EDIT_LAYER").unwrap();
+    let bundle = Bundle::open(&path).unwrap();
+    let brushes = BrushSet::for_bundle(&bundle).unwrap();
+    let found = bundle.doc.find_layer(&layer).unwrap();
+    let marks = bundle.read_marks(&found.id, &found.cels()[0].id).unwrap();
+    let (w, h) = (bundle.doc.canvas.width, bundle.doc.canvas.height);
+    let (replay, _, _) = CelReplay::replay(w, h, marks, &brushes).unwrap();
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let t = Instant::now();
+    let raw = replay.encode_snapshots().unwrap();
+    let encoded = ms(t);
+    let t = Instant::now();
+    let packed = zstd::encode_all(&raw[..], 1).unwrap();
+    let compressed = ms(t);
+    let t = Instant::now();
+    let unpacked = zstd::decode_all(&packed[..]).unwrap();
+    let decompressed = ms(t);
+    let t = Instant::now();
+    let keys = replay.keys().to_vec();
+    let mut reopened = CelReplay::from_cache(w, h, keys, replay.footprints().to_vec())
+        .with_marks(replay.marks().to_vec())
+        .unwrap()
+        .with_stored(move || Some(unpacked.clone()));
+    let mut raster = klad_brush::Raster::new(w, h);
+    let marks = replay.marks().to_vec();
+    let _ = reopened.update(&mut raster, marks, &brushes);
+    let pulled = ms(t);
+    println!(
+        "snapshots {} MB raw, {} MB packed; encode {encoded:.0} ms, zstd {compressed:.0} ms, unzstd {decompressed:.0} ms, read back {pulled:.0} ms",
+        raw.len() >> 20,
+        packed.len() >> 20
     );
 }
