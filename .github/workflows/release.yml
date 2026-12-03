@@ -21,11 +21,16 @@ jobs:
     needs: check
     if: github.event_name == 'workflow_dispatch' || vars.WINDOWS_RELEASE == 'yes'
     runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
     defaults:
       run:
         shell: bash
     env:
       VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+      KLAD_SIGN: "1"
     steps:
       - name: The version
         run: |
@@ -53,17 +58,24 @@ jobs:
           set -o pipefail
           bash packaging/archive.sh x86_64-pc-windows-msvc dist 2>&1 | tee built.txt || { bash .github/failed.sh "Build" built.txt; exit 1; }
           echo "STAGE=$(grep -E '\.zip$' built.txt | tail -1 | sed 's/\.zip$//')" >> "$GITHUB_ENV"
-      # TODO: sign klad.exe and klad-editor.exe once Windows signing is set up (KLA-529)
       - name: Inno Setup
         run: |
           [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup --version 6.4.3 -y --no-progress
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign klad.exe and klad-editor.exe
+        run: |
+          set -o pipefail
+          bash packaging/windows/sign.sh "$STAGE/klad.exe" "$STAGE/klad-editor.exe" 2>&1 | tee sign.txt || { bash .github/failed.sh "Signing" sign.txt; exit 1; }
       - name: The installer
         run: |
           set -o pipefail
           bash packaging/windows/setup.sh "$STAGE" dist 2>&1 | tee setup.txt || { bash .github/failed.sh "The installer" setup.txt; exit 1; }
           echo "SETUP=$(tail -1 setup.txt)" >> "$GITHUB_ENV"
-      # TODO: sign the installer too (KLA-529)
-      - name: The installer installs, puts klad on the PATH and uninstalls
+      - name: The installer and klad are signed, install, put klad on the PATH and uninstall
         run: |
           set -o pipefail
           bash packaging/windows/check-install.sh "$SETUP" 2>&1 | tee check.txt || { bash .github/failed.sh "The installer check" check.txt; exit 1; }
