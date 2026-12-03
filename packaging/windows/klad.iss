@@ -30,6 +30,9 @@ SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
 CloseApplications=yes
+#if GetEnv("KLAD_SIGN") == "1"
+SignTool=klad
+#endif
 
 [Tasks]
 Name: path; Description: "Put the klad command on the PATH, so agents and terminals find it"

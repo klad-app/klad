@@ -7,6 +7,12 @@ on_path() {
   value="$(MSYS_NO_PATHCONV=1 reg query 'HKCU\Environment' /v Path 2>/dev/null || true)"
   grep -qi 'Programs\\klad' <<<"$value"
 }
+signed() {
+  local status
+  status="$(powershell -NoProfile -Command "\$s = Get-AuthenticodeSignature -LiteralPath '$(cygpath -w "$1")'; [string]\$s.Status + ' ' + \$s.SignerCertificate.Subject" | tr -d '\r')"
+  echo "$1: $status"
+  [[ "$status" == Valid\ * ]] || { echo "error: $1 is not validly signed" >&2; exit 1; }
+}
 set -x
 MSYS_NO_PATHCONV=1 "$setup" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 "$app/klad.exe" --version
@@ -14,6 +20,11 @@ test -f "$app/klad-editor.exe"
 test -f "$app/fonts/fonts.json"
 test -d "$app/samples"
 test -f "$app/unins000.exe"
+if [ "${KLAD_SIGN:-}" = 1 ]; then
+  for file in "$setup" "$app/klad.exe" "$app/klad-editor.exe" "$app/unins000.exe"; do
+    signed "$file"
+  done
+fi
 on_path || { echo "error: the installer did not put $app on the PATH" >&2; exit 1; }
 MSYS_NO_PATHCONV=1 "$app/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES
 set +x

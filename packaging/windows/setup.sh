@@ -8,5 +8,9 @@ iscc="${ISCC:-/c/Program Files (x86)/Inno Setup 6/ISCC.exe}"
 [ -f "$iscc" ] || { echo "error: Inno Setup's ISCC.exe is not at $iscc; install Inno Setup 6, or point ISCC at it" >&2; exit 1; }
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)"
 export KLAD_VERSION="$version" KLAD_NUMERIC="${version%%-*}" KLAD_STAGE="$(cygpath -w "$stage")" KLAD_OUT="$(cygpath -w "$out")"
-MSYS_NO_PATHCONV=1 "$iscc" /Q "$(cygpath -w "$here/klad.iss")"
+sign=()
+if [ "${KLAD_SIGN:-}" = 1 ]; then
+  sign=("/Sklad=\$q$(cygpath -w "$BASH")\$q \$q$(cygpath -m "$here/sign.sh")\$q \$f")
+fi
+MSYS_NO_PATHCONV=1 "$iscc" /Q "${sign[@]}" "$(cygpath -w "$here/klad.iss")"
 echo "$out/klad-$version-windows-x86_64-setup.exe"
