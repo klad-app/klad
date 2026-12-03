@@ -189,6 +189,7 @@ fn settle(h: &mut Harness<'static, Editor>) {
     let waiting = |ed: &Editor| {
         (!ed.canvas_current() && ed.timeline.player.is_none())
             || !ed.jobs.is_empty()
+            || ed.scene.redrawing()
             || ed.scene.bundle.changed_on_disk()
     };
     h.run_steps(2);
@@ -537,6 +538,7 @@ fn stroke_lands(h: &mut Harness<'static, Editor>) -> Result<(), Broken> {
 struct How {
     spoil: Option<usize>,
     look_first: bool,
+    background: bool,
 }
 
 fn run(paper: Paper, acts: &[Act], name: &str, how: How) -> Result<Slowest, Broken> {
@@ -561,6 +563,9 @@ fn run(paper: Paper, acts: &[Act], name: &str, how: How) -> Result<Slowest, Brok
 
 fn walk(path: &Path, acts: &[Act], how: How) -> Result<Slowest, Broken> {
     let mut h = harness(editor(path), WINDOW);
+    if how.background {
+        h.state_mut().scene.redraw_wait = Some(Duration::ZERO);
+    }
     settle(&mut h);
     let start = marks_on_disk(path).ok_or(Broken {
         rule: "the drawing on disk opens",
@@ -735,7 +740,11 @@ fn many(paper: Paper, from: u64, count: u64, length: usize) -> Vec<(u64, Result<
                         break;
                     }
                     let acts = script(seed, paper, length);
-                    let result = run(paper, &acts, &format!("monkey-{paper:?}-{seed}"), How::default());
+                    let how = How {
+                        background: seed.is_multiple_of(2),
+                        ..How::default()
+                    };
+                    let result = run(paper, &acts, &format!("monkey-{paper:?}-{seed}"), how);
                     found.lock().unwrap().push((seed, result));
                 }
             });
@@ -838,8 +847,8 @@ fn the_kept_runs_still_break_their_rule() {
         .enumerate()
         .filter_map(|(n, kept)| {
             let how = How {
-                spoil: None,
                 look_first: kept.look_first,
+                ..How::default()
             };
             match run(kept.paper, kept.acts, &format!("monkey-kept-{n}"), how) {
                 Err(b) if b.rule == kept.rule => None,
@@ -863,7 +872,7 @@ fn the_rules_catch_a_change_that_never_reached_the_disk() {
         "monkey-spoiled",
         How {
             spoil: Some(3),
-            look_first: false,
+            ..How::default()
         },
     );
     assert_eq!(

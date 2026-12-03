@@ -23,9 +23,13 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 const CACHE_BYTES: usize = 1 << 30;
 const SNAPSHOTS: usize = 256 << 20;
+pub const REDRAW_WAIT: Duration = Duration::from_millis(20);
 
 pub type Tiles = Vec<(usize, Vec<f16>)>;
 
@@ -107,12 +111,63 @@ fn inode(_meta: &fs::Metadata) -> u64 {
 pub struct CelData {
     pub replay: CelReplay,
     file_hash: u64,
+    redraw: Option<Redraw>,
+}
+
+type Redrawn = (CelReplay, Raster, Vec<usize>);
+
+struct Redraw {
+    layer: String,
+    target: u64,
+    newest: u64,
+    marks: Vec<Mark>,
+    brushes: BrushSet,
+    since: Instant,
+    rx: std::sync::Mutex<Receiver<Result<Redrawn>>>,
 }
 
 impl CelData {
-    pub fn marks(&self) -> &[Mark] {
-        self.replay.marks()
+    fn new(replay: CelReplay, file_hash: u64) -> Self {
+        Self {
+            replay,
+            file_hash,
+            redraw: None,
+        }
     }
+
+    pub fn marks(&self) -> &[Mark] {
+        self.redraw
+            .as_ref()
+            .map_or_else(|| self.replay.marks(), |r| &r.marks[..])
+    }
+}
+
+fn start_redraw(
+    replay: &CelReplay,
+    raster: &Raster,
+    marks: Vec<Mark>,
+    brushes: &BrushSet,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    hold: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Receiver<Result<Redrawn>> {
+    let (mut replay, mut raster, brushes) = (replay.clone(), raster.clone(), brushes.clone());
+    let (tx, rx) = channel();
+    crate::background().spawn(move || {
+        while hold
+            .as_ref()
+            .is_some_and(|h| h.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let done = replay
+            .update(&mut raster, marks, &brushes)
+            .map(|updated| (replay, raster, updated.tiles));
+        let _ = tx.send(done);
+        if let Some(wake) = wake {
+            wake();
+        }
+    });
+    rx
 }
 
 pub struct Preview<'a> {
@@ -150,6 +205,11 @@ pub struct Scene {
     pub lean: bool,
     previews: BTreeMap<String, Layer>,
     unshown: bool,
+    pub redraw_wait: Option<Duration>,
+    pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    landings: u64,
+    #[cfg(test)]
+    pub hold: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub type Plan = Vec<(String, Vec<Ghost>)>;
@@ -549,6 +609,7 @@ pub struct CanvasRequest {
     frame: u32,
     active: Vec<usize>,
     rev: u64,
+    landings: u64,
     bundle: Bundle,
     rasters: Rasters,
     paint: Vec<(String, String)>,
@@ -573,6 +634,7 @@ pub struct CanvasDone {
     pub bytes: usize,
     active: Vec<usize>,
     rev: u64,
+    landings: u64,
     paint: Vec<Loaded>,
     vector: Vec<(String, u64, Raster)>,
     onions: Onions,
@@ -623,7 +685,7 @@ impl CanvasRequest {
                 let (layer, cel) = pair;
                 match lean_hit && !keep.contains(cel.as_str()) {
                     true => match records.strokes(&self.bundle, layer, cel).ok().flatten() {
-                        Some((replay, file_hash)) => (None, Some((cel.clone(), CelData { replay, file_hash }))),
+                        Some((replay, file_hash)) => (None, Some((cel.clone(), CelData::new(replay, file_hash)))),
                         None => (Some(pair), None),
                     },
                     false => (Some(pair), None),
@@ -708,6 +770,7 @@ impl CanvasRequest {
             thumbs,
             active: self.active,
             rev: self.rev,
+            landings: self.landings,
             paint,
             vector,
             onions,
@@ -869,14 +932,7 @@ type Wanted<'a> = (Vec<&'a (String, String)>, Vec<(String, CelData)>);
 
 fn load_paint(bundle: &Bundle, layer: &str, cel: &str, brushes: &BrushSet) -> Result<Loaded> {
     let load = CelCache::new(bundle, brushes, Write::WhenSlow).load(bundle, brushes, layer, cel, true)?;
-    Ok((
-        cel.to_string(),
-        load.raster,
-        CelData {
-            replay: load.replay,
-            file_hash: load.file_hash,
-        },
-    ))
+    Ok((cel.to_string(), load.raster, CelData::new(load.replay, load.file_hash)))
 }
 
 fn paint_cels(doc: &Document, frame: u32) -> Vec<(String, String)> {
@@ -1053,6 +1109,11 @@ impl Scene {
             hashes: BTreeMap::new(),
             previews: BTreeMap::new(),
             unshown: false,
+            redraw_wait: (!cfg!(test)).then_some(REDRAW_WAIT),
+            wake: None,
+            landings: 0,
+            #[cfg(test)]
+            hold: Arc::default(),
         };
         scene.active = scene.default_active();
         Ok(scene)
@@ -1106,6 +1167,11 @@ impl Scene {
             hashes: BTreeMap::new(),
             previews: BTreeMap::new(),
             unshown: false,
+            redraw_wait: (!cfg!(test)).then_some(REDRAW_WAIT),
+            wake: None,
+            landings: 0,
+            #[cfg(test)]
+            hold: Arc::default(),
         };
         scene.active = scene.default_active();
         scene.trim();
@@ -1309,6 +1375,7 @@ impl Scene {
             frame,
             active: self.active.clone(),
             rev: doc.rev,
+            landings: self.landings,
             bundle: Bundle {
                 root: self.bundle.root.clone(),
                 seen: self.bundle.seen,
@@ -1341,11 +1408,15 @@ impl Scene {
         }
         self.take_loaded(done.paint, done.vector);
         done.strokes.into_iter().for_each(|(id, data)| {
-            if self.cels.get(&id).is_none_or(|d| d.file_hash != data.file_hash) {
+            if self
+                .cels
+                .get(&id)
+                .is_none_or(|d| d.file_hash != data.file_hash && d.redraw.is_none())
+            {
                 self.cels.insert(id, data);
             }
         });
-        let fits = wanted && done.frame == self.frame && done.active == self.active;
+        let fits = wanted && done.frame == self.frame && done.active == self.active && done.landings == self.landings;
         if fits {
             self.onions = done.onions;
             self.onion_key = onion::plan_hash(&self.onion_plan(self.frame), |cel| self.loaded_version(cel));
@@ -1380,6 +1451,7 @@ impl Scene {
         let garbage: Vec<Raster> = paint_cels(&self.bundle.doc, self.frame)
             .into_iter()
             .filter(|(_, c)| Some(c) != active.as_ref())
+            .filter(|(_, c)| self.cels.get(c).is_none_or(|d| d.redraw.is_none()))
             .filter_map(|(_, c)| self.rasters.remove(&c))
             .collect();
         if !garbage.is_empty() {
@@ -1696,13 +1768,8 @@ impl Scene {
             .ok_or_else(|| crate::report::bug("a new drawing was not added"))?;
         let (w, h) = self.size();
         self.rasters.insert(cel.clone(), Raster::new(w, h));
-        self.cels.insert(
-            cel.clone(),
-            CelData {
-                replay: CelReplay::new(w, h),
-                file_hash: fnv(FNV_OFFSET, &[]),
-            },
-        );
+        self.cels
+            .insert(cel.clone(), CelData::new(CelReplay::new(w, h), fnv(FNV_OFFSET, &[])));
         Ok(cel)
     }
 
@@ -1720,6 +1787,7 @@ impl Scene {
     ) -> Result<Vec<usize>> {
         self.end_previews()?;
         self.bundle.ensure_unchanged()?;
+        let mut landed = self.finish_redraws()?;
         let cel = self.ensure_active_cel()?;
         let raster = self
             .rasters
@@ -1729,12 +1797,14 @@ impl Scene {
             .cels
             .get_mut(&cel)
             .ok_or_else(|| crate::report::bug(format!("drawing {cel} has no strokes")))?;
-        Ok(data.replay.commit_stroke(raster, stroke, buffer, blend, def))
+        landed.extend(data.replay.commit_stroke(raster, stroke, buffer, blend, def));
+        Ok(landed)
     }
 
     pub fn commit_fill(&mut self, fill: Fill, brushes: &BrushSet) -> Result<Vec<usize>> {
         self.end_previews()?;
         self.bundle.ensure_unchanged()?;
+        let mut landed = self.finish_redraws()?;
         let cel = self.ensure_active_cel()?;
         let raster = self
             .rasters
@@ -1744,7 +1814,8 @@ impl Scene {
             .cels
             .get_mut(&cel)
             .ok_or_else(|| crate::report::bug(format!("drawing {cel} has no strokes")))?;
-        data.replay.paint(raster, Mark::Fill(fill), brushes)
+        landed.extend(data.replay.paint(raster, Mark::Fill(fill), brushes)?);
+        Ok(landed)
     }
 
     pub fn fill_reference(&self, reference: &FillRef, brushes: &BrushSet) -> Result<Raster> {
@@ -1909,6 +1980,9 @@ impl Scene {
 
     fn take_loaded(&mut self, paint: Vec<Loaded>, vector: Vec<(String, u64, Raster)>) {
         paint.into_iter().for_each(|(id, raster, data)| {
+            if self.cels.get(&id).is_some_and(|d| d.redraw.is_some()) {
+                return;
+            }
             self.rasters.entry(id.clone()).or_insert(raster);
             if self.cels.get(&id).is_none_or(|d| d.file_hash != data.file_hash) {
                 self.cels.insert(id, data);
@@ -2445,7 +2519,7 @@ impl Scene {
     }
 
     pub fn preview_snapshot(&self, cels: &[String], brushes: &BrushSet) -> Option<crate::preview::Snapshot> {
-        if self.slimmed() || self.stale || (self.tint_mask && self.active_is_mask()) {
+        if self.slimmed() || self.stale || (self.tint_mask && self.active_is_mask()) || self.redrawing_any(cels) {
             return None;
         }
         let replays = cels
@@ -2500,7 +2574,18 @@ impl Scene {
         let (w, h) = self.size();
         let bytes = fs::read(self.bundle.strokes_path(layer, cel)).unwrap_or_default();
         let hash = fnv(FNV_OFFSET, &bytes);
-        if self.cels.get(cel).is_some_and(|d| d.file_hash == hash) {
+        if let Some(data) = self.cels.get_mut(cel)
+            && data.file_hash == hash
+        {
+            data.redraw = None;
+            return Ok(());
+        }
+        if self
+            .cels
+            .get(cel)
+            .and_then(|d| d.redraw.as_ref())
+            .is_some_and(|r| r.newest == hash)
+        {
             return Ok(());
         }
         if self.lean
@@ -2517,24 +2602,160 @@ impl Scene {
             decode_cel(&bytes)?
         };
         match (self.cels.get_mut(cel), self.rasters.get_mut(cel)) {
+            (Some(data), Some(_)) if data.redraw.is_some() => {
+                if let Some(redraw) = data.redraw.as_mut() {
+                    (redraw.marks, redraw.newest) = (marks, hash);
+                }
+            }
             (Some(data), Some(raster)) => {
-                dirty.extend(data.replay.update(raster, marks, brushes)?.tiles);
-                data.file_hash = hash;
+                #[cfg(test)]
+                let hold = Some(self.hold.clone());
+                #[cfg(not(test))]
+                let hold = None;
+                let rx = start_redraw(&data.replay, raster, marks.clone(), brushes, self.wake.clone(), hold);
+                let got = match self.redraw_wait {
+                    Some(wait) => rx.recv_timeout(wait),
+                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match got {
+                    Ok(done) => {
+                        let (replay, fresh, tiles) = done?;
+                        (data.replay, *raster, data.file_hash) = (replay, fresh, hash);
+                        dirty.extend(tiles);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        data.redraw = Some(Redraw {
+                            layer: layer.to_string(),
+                            target: hash,
+                            newest: hash,
+                            marks,
+                            brushes: brushes.clone(),
+                            since: Instant::now(),
+                            rx: std::sync::Mutex::new(rx),
+                        });
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(crate::report::bug(format!("the redraw of {cel} stopped")));
+                    }
+                }
             }
             _ => {
                 let (replay, fresh, _) = CelReplay::replay(w, h, marks, brushes)?;
                 dirty.extend(occupied(self.rasters.get(cel)).chain(occupied(Some(&fresh))));
                 self.rasters.insert(cel.to_string(), fresh);
-                self.cels.insert(
-                    cel.to_string(),
-                    CelData {
-                        replay,
-                        file_hash: hash,
-                    },
-                );
+                self.cels.insert(cel.to_string(), CelData::new(replay, hash));
             }
         }
         Ok(())
+    }
+
+    pub fn redrawing(&self) -> bool {
+        self.cels.values().any(|d| d.redraw.is_some())
+    }
+
+    pub fn redrawing_any<'a>(&self, cels: impl IntoIterator<Item = &'a String>) -> bool {
+        cels.into_iter()
+            .any(|c| self.cels.get(c).is_some_and(|d| d.redraw.is_some()))
+    }
+
+    pub fn redraws(&self) -> Vec<(String, Instant)> {
+        self.cels
+            .values()
+            .filter_map(|d| d.redraw.as_ref())
+            .map(|r| (r.layer.clone(), r.since))
+            .collect()
+    }
+
+    pub fn tend_redraws(&mut self, wait: Duration) -> Result<Vec<usize>> {
+        let until = Instant::now() + wait;
+        let mut dirty = BTreeSet::new();
+        loop {
+            let pending: Vec<String> = self
+                .cels
+                .iter()
+                .filter(|(_, d)| d.redraw.is_some())
+                .map(|(c, _)| c.clone())
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            let landed = pending
+                .iter()
+                .map(|cel| {
+                    let left = until.saturating_duration_since(Instant::now());
+                    self.land_redraw(cel, Some(left), &mut dirty)
+                })
+                .collect::<Result<Vec<bool>>>()?;
+            if !landed.contains(&true) || Instant::now() >= until {
+                break;
+            }
+        }
+        self.landed(dirty)
+    }
+
+    pub fn finish_redraws(&mut self) -> Result<Vec<usize>> {
+        let wait = self.redraw_wait.take();
+        let mut dirty = BTreeSet::new();
+        let done = (|| {
+            while let Some(cel) = self
+                .cels
+                .iter()
+                .find(|(_, d)| d.redraw.is_some())
+                .map(|(c, _)| c.clone())
+            {
+                self.land_redraw(&cel, None, &mut dirty)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        self.redraw_wait = wait;
+        done?;
+        self.landed(dirty)
+    }
+
+    fn land_redraw(&mut self, cel: &str, wait: Option<Duration>, dirty: &mut BTreeSet<usize>) -> Result<bool> {
+        let Some(redraw) = self.cels.get(cel).and_then(|d| d.redraw.as_ref()) else {
+            return Ok(false);
+        };
+        let rx = crate::stats::lock(&redraw.rx);
+        let got = match wait {
+            Some(wait) if wait.is_zero() => rx.try_recv().map_err(|e| match e {
+                TryRecvError::Empty => RecvTimeoutError::Timeout,
+                TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+            }),
+            Some(wait) => rx.recv_timeout(wait),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        drop(rx);
+        let done = match got {
+            Ok(done) => done,
+            Err(RecvTimeoutError::Timeout) => return Ok(false),
+            Err(RecvTimeoutError::Disconnected) => Err(crate::report::bug(format!("the redraw of {cel} stopped"))),
+        };
+        let Some(data) = self.cels.get_mut(cel) else {
+            return Ok(false);
+        };
+        let Some(redraw) = data.redraw.take() else {
+            return Ok(false);
+        };
+        let Some(raster) = self.rasters.get_mut(cel) else {
+            data.file_hash = 0;
+            self.stale = true;
+            return Ok(true);
+        };
+        let (replay, fresh, tiles) = done?;
+        (data.replay, *raster, data.file_hash) = (replay, fresh, redraw.target);
+        dirty.extend(tiles);
+        self.landings += 1;
+        self.sync_paint(&redraw.layer, cel, &redraw.brushes, dirty)?;
+        Ok(true)
+    }
+
+    fn landed(&mut self, dirty: BTreeSet<usize>) -> Result<Vec<usize>> {
+        let dirty: Vec<usize> = dirty.into_iter().collect();
+        if !dirty.is_empty() {
+            self.rebuild_caches(Some(&dirty))?;
+        }
+        Ok(dirty)
     }
 
     fn sync(&mut self, old: &Document, brushes: &BrushSet) -> Result<Vec<usize>> {
@@ -2546,9 +2767,18 @@ impl Scene {
                 self.onion.clone(),
                 self.onion_on,
                 std::mem::take(&mut self.onion_marked),
+                self.redraw_wait,
+                self.wake.take(),
             );
             *self = Self::open_at(&self.bundle.root.clone(), self.frame)?;
-            (self.tint_mask, self.onion, self.onion_on, self.onion_marked) = kept;
+            (
+                self.tint_mask,
+                self.onion,
+                self.onion_on,
+                self.onion_marked,
+                self.redraw_wait,
+                self.wake,
+            ) = kept;
             self.refresh(brushes)?;
             return Ok(self.all_tiles());
         }
@@ -2700,6 +2930,178 @@ mod tests {
             held,
             "kept while another layer is active"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn smudged(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("draw-scene-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut doc = Document::new(600, 300);
+        doc.layers = vec![Layer::paint("a", "a", "ca"), Layer::paint("b", "b", "cb")];
+        let bundle = Bundle::create(&dir, doc).unwrap();
+        let mut painted = marks(Synth::canvas(600.0, 300.0).strokes(60, 3));
+        [
+            (40.0, 60.0, 560.0, 240.0),
+            (560.0, 40.0, 60.0, 260.0),
+            (300.0, 20.0, 320.0, 280.0),
+        ]
+        .iter()
+        .enumerate()
+        .for_each(|(i, &(x0, y0, x1, y1))| {
+            let brush = if i == 1 { "blender" } else { "smudge" };
+            painted.push(Mark::from(
+                Stroke::new(0, brush, [0.0, 0.0, 0.0, 1.0], 90.0, 9 + i as u32)
+                    .with_points(&[(x0, y0, 1.0), (x1, y1, 1.0)], 4.0),
+            ));
+        });
+        painted.iter_mut().enumerate().for_each(|(i, m)| m.set_id(i as u32 + 1));
+        bundle.write_marks("a", "ca", &painted).unwrap();
+        bundle
+            .write_marks("b", "cb", &marks(Synth::canvas(600.0, 300.0).strokes(10, 4)))
+            .unwrap();
+        dir
+    }
+
+    fn replayed(scene: &Scene, cel: &str, brushes: &BrushSet) -> u64 {
+        klad_brush::replay(600, 300, scene.marks_of(cel), brushes)
+            .unwrap()
+            .raster
+            .hash()
+    }
+
+    fn moved(scene: &mut Scene, id: u32, x: f32, brushes: &BrushSet) -> Vec<usize> {
+        let line = format!(r#"{{"op":"transform","ids":["ca:s{id}"],"x":{x}}}"#);
+        scene
+            .apply(&klad_core::ops::parse_lines(&line).unwrap(), brushes)
+            .unwrap()
+    }
+
+    fn landed(scene: &mut Scene) -> Vec<usize> {
+        let start = std::time::Instant::now();
+        let mut tiles = Vec::new();
+        while scene.redrawing() && start.elapsed() < Duration::from_secs(60) {
+            tiles.extend(scene.tend_redraws(Duration::ZERO).unwrap());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!scene.redrawing(), "the redraw landed");
+        tiles
+    }
+
+    #[test]
+    fn a_slow_redraw_lands_later_as_a_full_replay_draws_it_and_edits_queue_behind_it() {
+        let brushes = BrushSet::presets();
+        let dir = smudged("redraw-later");
+        let mut scene = Scene::open(&dir).unwrap();
+        scene.set_active(vec![0]).unwrap();
+        scene.redraw_wait = Some(Duration::ZERO);
+        scene.hold.store(true, std::sync::atomic::Ordering::Relaxed);
+        let before = scene.rasters["ca"].hash();
+        let first = scene.marks_of("ca")[0].bounds().unwrap();
+        let dirty = moved(&mut scene, 1, 30.0, &brushes);
+        assert!(scene.redrawing(), "the redraw goes on behind the window");
+        assert_eq!(scene.redraws().len(), 1);
+        assert_eq!(scene.redraws()[0].0, "a");
+        assert!(
+            dirty.is_empty(),
+            "nothing of the layer changes before it lands: {dirty:?}"
+        );
+        assert_eq!(
+            scene.rasters["ca"].hash(),
+            before,
+            "the old picture stays until it lands"
+        );
+        let shifted = scene.marks_of("ca")[0].bounds().unwrap();
+        assert_eq!(shifted[0], first[0] + 30.0, "the marks are already the moved ones");
+        assert!(
+            scene.preview_snapshot(&["ca".to_string()], &brushes).is_none(),
+            "no drag preview from a picture that is behind"
+        );
+        let second = scene.marks_of("ca")[1].bounds().unwrap();
+        moved(&mut scene, 2, -20.0, &brushes);
+        assert!(scene.redrawing(), "a second edit queues behind the first");
+        assert_eq!(
+            scene.marks_of("ca")[1].bounds().unwrap()[0],
+            second[0] - 20.0,
+            "the marks follow the newest edit"
+        );
+        scene
+            .apply(
+                &klad_core::ops::parse_lines(r##"{"op":"stroke","layer":"b","path":"M10 10 L80 80","size":6}"##)
+                    .unwrap(),
+                &brushes,
+            )
+            .unwrap();
+        let mut layers: Vec<String> = scene.redraws().into_iter().map(|(l, _)| l).collect();
+        layers.sort();
+        assert_eq!(layers, ["a", "b"], "each layer redraws on its own");
+        scene.hold.store(false, std::sync::atomic::Ordering::Relaxed);
+        let tiles = landed(&mut scene);
+        assert!(!tiles.is_empty(), "the landed tiles come back to be shown");
+        assert_eq!(
+            scene.rasters["ca"].hash(),
+            replayed(&scene, "ca", &brushes),
+            "both edits landed, in order, as a full replay draws them"
+        );
+        assert_eq!(scene.rasters["cb"].hash(), replayed(&scene, "cb", &brushes));
+        let on_disk = scene.bundle.read_marks("a", "ca").unwrap();
+        assert_eq!(scene.marks_of("ca"), &on_disk[..]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn undo_during_a_redraw_drops_it_and_redo_redraws_again() {
+        let brushes = BrushSet::presets();
+        let dir = smudged("redraw-undo");
+        let mut scene = Scene::open(&dir).unwrap();
+        scene.set_active(vec![0]).unwrap();
+        scene.redraw_wait = Some(Duration::ZERO);
+        scene.hold.store(true, std::sync::atomic::Ordering::Relaxed);
+        let before = scene.rasters["ca"].hash();
+        let marks_before = scene.marks_of("ca").to_vec();
+        moved(&mut scene, 1, 30.0, &brushes);
+        assert!(scene.redrawing());
+        scene.step(klad_core::history::Stack::Undo, &brushes).unwrap();
+        assert!(
+            !scene.redrawing(),
+            "undoing back to the picture on screen ends the redraw"
+        );
+        assert_eq!(scene.marks_of("ca"), &marks_before[..]);
+        assert_eq!(scene.rasters["ca"].hash(), before);
+        moved(&mut scene, 1, 30.0, &brushes);
+        moved(&mut scene, 2, 25.0, &brushes);
+        scene.step(klad_core::history::Stack::Undo, &brushes).unwrap();
+        assert!(scene.redrawing(), "undoing one of two queued edits keeps the first");
+        scene.hold.store(false, std::sync::atomic::Ordering::Relaxed);
+        landed(&mut scene);
+        let on_disk = scene.bundle.read_marks("a", "ca").unwrap();
+        assert_eq!(scene.marks_of("ca"), &on_disk[..]);
+        assert_eq!(
+            on_disk[1].bounds(),
+            marks_before[1].bounds(),
+            "the second move was undone"
+        );
+        assert_ne!(on_disk[0].bounds(), marks_before[0].bounds(), "the first move stays");
+        assert_eq!(scene.rasters["ca"].hash(), replayed(&scene, "ca", &brushes));
+        scene.hold.store(true, std::sync::atomic::Ordering::Relaxed);
+        scene.step(klad_core::history::Stack::Redo, &brushes).unwrap();
+        assert!(scene.redrawing());
+        scene.hold.store(false, std::sync::atomic::Ordering::Relaxed);
+        scene.finish_redraws().unwrap();
+        assert_eq!(scene.rasters["ca"].hash(), replayed(&scene, "ca", &brushes));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_quick_redraw_lands_in_the_same_call_as_before() {
+        let brushes = BrushSet::presets();
+        let dir = smudged("redraw-quick");
+        let mut scene = Scene::open(&dir).unwrap();
+        scene.set_active(vec![0]).unwrap();
+        scene.redraw_wait = Some(Duration::from_secs(60));
+        let dirty = moved(&mut scene, 1, 30.0, &brushes);
+        assert!(!scene.redrawing());
+        assert!(!dirty.is_empty());
+        assert_eq!(scene.rasters["ca"].hash(), replayed(&scene, "ca", &brushes));
         fs::remove_dir_all(&dir).unwrap();
     }
 

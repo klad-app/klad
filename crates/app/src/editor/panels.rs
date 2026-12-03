@@ -941,6 +941,19 @@ impl Editor {
             .is_some_and(|f| now.duration_since(f.since) > slow)
         {
             work.push("drawing the move".to_string());
+        } else if let Some((layer, _)) = self
+            .scene
+            .redraws()
+            .into_iter()
+            .find(|(_, since)| now.duration_since(*since) > slow)
+        {
+            let name = self
+                .scene
+                .bundle
+                .doc
+                .layer(&layer)
+                .map_or("a layer", |l| l.name.as_str());
+            work.push(format!("redrawing {name}"));
         }
         if self.path_commit.is_some() {
             work.push("drawing the edited path".to_string());

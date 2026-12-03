@@ -723,6 +723,7 @@ struct Finish {
     rev: u64,
     dirty: BTreeSet<usize>,
     since: Instant,
+    redraw: bool,
 }
 
 struct PreviewState {
@@ -1096,6 +1097,8 @@ impl Editor {
     pub(crate) fn open(ctx: egui::Context, path: &Path) -> Result<Self> {
         let start = Instant::now();
         let mut scene = Scene::open_lazy(path)?;
+        let waker = ctx.clone();
+        scene.wake = Some(Arc::new(move || waker.request_repaint()));
         let brushes = BrushSet::for_bundle(&scene.bundle)?;
         let embedded = scene.bundle.brushes()?;
         let as_read = !scene.bundle.changed_on_disk();
@@ -2148,8 +2151,9 @@ impl Editor {
             self.dirty.extend(dirty.into_iter().chain(state.release()));
             return;
         }
+        let redraw = self.scene.redrawing_any(state.snap.cels.keys());
         match state.done.take() {
-            Some((done, exact, composed)) if state.job.is_none() && done == ops => {
+            Some((done, exact, composed)) if !redraw && state.job.is_none() && done == ops => {
                 let settled = match exact && !self.scene.uses_caches() {
                     true => composed,
                     false => BTreeSet::new(),
@@ -2158,7 +2162,7 @@ impl Editor {
                 let rest = dirty.into_iter().chain(state.release()).collect();
                 self.settle(&pending, &settled, rest);
             }
-            Some((_, false, _)) => self.dirty.extend(dirty.into_iter().chain(state.release())),
+            Some((_, false, _)) if !redraw => self.dirty.extend(dirty.into_iter().chain(state.release())),
             done => {
                 state.done = done;
                 state.finish = Some(Finish {
@@ -2166,6 +2170,7 @@ impl Editor {
                     rev: self.scene.bundle.doc.rev,
                     dirty: dirty.into_iter().collect(),
                     since: Instant::now(),
+                    redraw,
                 });
                 self.preview = Some(state);
             }
@@ -2181,6 +2186,8 @@ impl Editor {
         let posing = self.live_pose();
         if let Some(mut state) = self.preview.take() {
             let mut keep = true;
+            let waiting = state.finish.as_ref().is_some_and(|f| f.redraw);
+            let redrawing = waiting && self.scene.redrawing_any(state.snap.cels.keys());
             match state.job.as_ref().and_then(|rx| rx.try_recv().ok()) {
                 Some(Ok(done)) => {
                     state.job = None;
@@ -2199,6 +2206,11 @@ impl Editor {
                         keep = false;
                         self.dirty.extend(earlier.into_iter().chain(done.hidden));
                         self.dirty.extend(state.release());
+                    } else if last && redrawing {
+                        if let Some(finish) = state.finish.as_mut() {
+                            finish.dirty.extend(done.hidden);
+                        }
+                        state.done = Some((done.ops, done.exact, composed));
                     } else if last {
                         keep = false;
                         let settled = match done.exact && !self.scene.uses_caches() {
@@ -2225,7 +2237,10 @@ impl Editor {
                     None => self.drag.is_none(),
                 };
                 let stale = state.finish.is_none() && (gone || state.snap.rev != rev || !self.canvas_current());
-                let late = state.finish.as_ref().is_some_and(|f| f.since.elapsed() > FINISH_WAIT);
+                let late = state.finish.as_ref().is_some_and(|f| match f.redraw {
+                    true => !redrawing,
+                    false => f.since.elapsed() > FINISH_WAIT,
+                });
                 match stale || late {
                     true => {
                         uploads.clear();
@@ -2636,7 +2651,10 @@ impl Editor {
             self.say(Tone::Info, format!("on layer {name}"));
             self.scene.rebuild_caches(None)?;
             if !self.ensure_canvas()? {
-                self.say(Tone::Info, format!("{name} is still loading; press again in a moment"));
+                let why = self
+                    .redrawing_note()
+                    .unwrap_or_else(|| format!("{name} is still loading"));
+                self.say(Tone::Info, format!("{why}; press again in a moment"));
                 return Ok(());
             }
         }
@@ -3775,10 +3793,10 @@ impl Editor {
             self.hold_still();
         }
         if pressing && needs_canvas && !self.ensure_canvas()? {
-            self.say(
-                Tone::Info,
-                format!("frame {} is still loading; draw again in a moment", self.scene.frame),
-            );
+            let why = self
+                .redrawing_note()
+                .unwrap_or_else(|| format!("frame {} is still loading", self.scene.frame));
+            self.say(Tone::Info, format!("{why}; draw again in a moment"));
             return Ok(());
         }
         match (self.tool, e.phase) {

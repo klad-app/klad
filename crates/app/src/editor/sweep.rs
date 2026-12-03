@@ -791,7 +791,11 @@ impl Desk {
         let started = Instant::now();
         let moving = self.moving;
         let waiting = |ed: &Editor| {
-            (!moving && !ed.canvas_current()) || !ed.jobs.is_empty() || ed.preview.is_some() || ed.path_commit.is_some()
+            (!moving && !ed.canvas_current())
+                || ed.scene.redrawing()
+                || !ed.jobs.is_empty()
+                || ed.preview.is_some()
+                || ed.path_commit.is_some()
         };
         self.h.run_steps(1);
         while waiting(self.ed()) && started.elapsed() < Duration::from_secs(8) {
