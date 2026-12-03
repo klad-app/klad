@@ -146,15 +146,15 @@ pub fn from_egui(events: &[egui::Event], held: &mut Option<egui::TouchId>) -> Ve
 
 #[cfg(any(windows, test))]
 mod ink;
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 mod win;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 pub use mac::Pen;
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 pub use win::Pen;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 pub fn attach(cc: &eframe::CreationContext) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if let Ok(handle) = cc.window_handle()
@@ -164,16 +164,16 @@ pub fn attach(cc: &eframe::CreationContext) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(test, not(windows)))]
 pub fn attach(_cc: &eframe::CreationContext) {}
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 #[derive(Clone, Default)]
 pub struct Pen {
     queue: std::rc::Rc<std::cell::RefCell<Vec<PenEvent>>>,
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 impl Pen {
     pub fn install() -> Option<Self> {
         None
@@ -189,7 +189,7 @@ impl Pen {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 mod mac {
     use super::{PenEvent, Phase};
     use block2::RcBlock;
