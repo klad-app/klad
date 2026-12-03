@@ -73,6 +73,7 @@ fn tip(def: &BrushDef) -> String {
 }
 
 pub fn set(bundle: &Path, id: &str, file: &Path) -> Result<()> {
+    klad_core::roots::check(file)?;
     let bundle = Bundle::open(bundle)?;
     let text = match file.to_str() {
         Some("-") => std::io::read_to_string(std::io::stdin())?,
@@ -106,6 +107,7 @@ pub fn set(bundle: &Path, id: &str, file: &Path) -> Result<()> {
 }
 
 pub fn picture(bundle: &Path, name: &str, file: &Path) -> Result<()> {
+    klad_core::roots::check(file)?;
     let bundle = Bundle::open(bundle)?;
     brushes::valid_image(name)?;
     let bytes = std::fs::read(file)?;

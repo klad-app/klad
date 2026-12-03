@@ -100,7 +100,10 @@ fn imported(bundle: &Path, props: &mut Map<String, Value>) -> Result<Value> {
     };
     let bytes = match file.as_str() {
         "clipboard" => klad_render::clipboard::png(&klad_render::clipboard::read()?),
-        _ => std::fs::read(&file).map_err(|e| anyhow!("reading {file}: {e}"))?,
+        _ => {
+            klad_core::roots::check(Path::new(&file))?;
+            std::fs::read(&file).map_err(|e| anyhow!("reading {file}: {e}"))?
+        }
     };
     let doc = Bundle::open(bundle)?.doc;
     let (src, w, h) = klad_render::assets::import_image(bundle, &bytes)?;

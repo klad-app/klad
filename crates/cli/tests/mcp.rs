@@ -269,3 +269,90 @@ fn klad_mcp_installs_itself_in_an_agent_apps_settings_and_takes_itself_out() {
     assert!(!ok && said.contains("claude-desktop, codex"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_reads_and_writes_files_only_inside_the_folders_klad_works_in() {
+    let dir = scratch("run-roots");
+    let (home, root, outside) = (dir.join("home"), dir.join("drawings"), dir.join("outside"));
+    [&home, &root, &outside]
+        .iter()
+        .for_each(|d| std::fs::create_dir_all(d).unwrap());
+    let mut s = Session::start(&home, &root);
+    s.text(
+        "new",
+        json!({"drawing": "cat", "width": 64, "height": 64, "background": "#ffffff"}),
+    );
+    let inside = root.canonicalize().unwrap();
+    s.text(
+        "run",
+        json!({"command": "render", "drawing": "cat", "args": ["--out", "cat.png"]}),
+    );
+    assert!(
+        inside.join("cat.png").is_file(),
+        "a relative path lands in the first folder"
+    );
+    s.text(
+        "run",
+        json!({"command": "export", "drawing": "cat", "args": ["-o", "art/cat.png"]}),
+    );
+    assert!(inside.join("art/cat.png").is_file(), "and so do folders made for it");
+
+    std::fs::copy(inside.join("cat.png"), outside.join("theirs.png")).unwrap();
+    std::fs::write(outside.join("theirs.gpl"), "GIMP Palette\n255 0 0 red\n").unwrap();
+    std::fs::write(outside.join("theirs.ttf"), b"font").unwrap();
+    let there = |name: &str| outside.join(name).display().to_string();
+    let cat = inside.join("cat.klad").display().to_string();
+    let attempts = [
+        json!({"command": "render", "drawing": "cat", "args": ["--out", there("x.png")]}),
+        json!({"command": "export", "drawing": "cat", "args": ["-o", there("x.png")]}),
+        json!({"command": "export", "drawing": "cat", "args": ["-o", "../outside/x.png"]}),
+        json!({"command": "save-as", "drawing": "cat", "args": [there("copy.klad")]}),
+        json!({"command": "rename", "drawing": "cat", "args": [there("moved.klad")]}),
+        json!({"command": "new", "args": [there("fresh.klad")]}),
+        json!({"command": "import", "args": [there("theirs.png"), "--into", cat]}),
+        json!({"command": "add", "drawing": "cat", "args": ["layer", "image", format!("src={}", there("theirs.png"))]}),
+        json!({"command": "brushes", "drawing": "cat", "args": ["--picture", "tip", there("theirs.png")]}),
+        json!({"command": "palette", "drawing": "cat", "args": ["--load", there("theirs.gpl")]}),
+        json!({"command": "font", "drawing": "cat", "args": [there("theirs.ttf")]}),
+        json!({"command": "brushes", "args": ["--export-library", there("inks.json")]}),
+        json!({"command": "info", "args": [there("theirs.klad")]}),
+    ];
+    attempts.iter().for_each(|attempt| {
+        let said = s.refused("run", attempt.clone());
+        assert!(said.contains("outside the folders"), "{attempt}: {said}");
+    });
+    let mut left: Vec<String> = std::fs::read_dir(&outside)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["theirs.gpl", "theirs.png", "theirs.ttf"],
+        "nothing was written outside"
+    );
+    assert!(
+        inside.join("cat.klad/doc.json").is_file(),
+        "the drawing stayed where it was"
+    );
+    let clipboard = s.refused("run", json!({"command": "import", "args": ["--clipboard"]}));
+    assert!(clipboard.contains("clipboard is not open"), "{clipboard}");
+    let svg = |href: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="8" height="8" fill="red"/><image href="{href}" width="64" height="64"/></svg>"#
+        )
+    };
+    std::fs::write(inside.join("near.svg"), svg("cat.png")).unwrap();
+    std::fs::write(inside.join("far.svg"), svg(&there("theirs.png"))).unwrap();
+    s.text("run", json!({"command": "import", "args": ["near.svg"]}));
+    s.text("run", json!({"command": "import", "args": ["far.svg"]}));
+    let pictures = |name: &str| std::fs::read_dir(inside.join(name).join("images")).map_or(0, |d| d.count());
+    assert_eq!(pictures("near.klad"), 1, "an SVG's picture beside it comes in");
+    assert_eq!(pictures("far.klad"), 0, "an SVG's picture outside the folders does not");
+    let ls = s.text("run", json!({"command": "ls", "drawing": "cat"}));
+    assert!(!ls.contains("image"), "no picture came in from outside: {ls}");
+    let (failed, _) = s.call("look", json!({"drawing": "cat"}));
+    assert!(!failed, "the other tools still work");
+    let _ = std::fs::remove_dir_all(&dir);
+}

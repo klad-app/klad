@@ -33,6 +33,7 @@ pub mod repair;
 pub mod retime;
 pub mod rig;
 pub mod rng;
+pub mod roots;
 pub mod samples;
 pub mod stroke;
 pub mod synth;

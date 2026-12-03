@@ -411,7 +411,7 @@ pub fn download(name: &str) -> Result<Family> {
 }
 
 pub fn bring(root: &Path, name: &str) -> Result<Chosen> {
-    if is_font(name) && root.join(assets::FONTS).join(name).is_file() {
+    if is_font(name) && !name.contains(['/', '\\']) && root.join(assets::FONTS).join(name).is_file() {
         return Ok(Chosen {
             file: name.to_string(),
             weight: None,
