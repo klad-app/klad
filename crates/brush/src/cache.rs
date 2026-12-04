@@ -84,9 +84,9 @@ impl CelCache {
     fn stored(&self, cel: &str, key: u64) -> impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static {
         let (path, base) = (self.snapshots_path(cel), self.base);
         move || {
-            let bytes = fs::read(&path).ok()?;
+            let mut bytes = fs::read(&path).ok()?;
             let fits = bytes.len() >= 16 && bytes[..8] == key.to_le_bytes() && bytes[8..16] == base.to_le_bytes();
-            fits.then(|| zstd::decode_all(&bytes[16..]).ok()).flatten()
+            fits.then(|| bytes.split_off(16))
         }
     }
 
@@ -238,9 +238,11 @@ impl CelCache {
         write_atomic(&record, &bytes)?;
         let snapshots = self.snapshots_path(cel);
         match replay.encode_snapshots() {
-            Some(raw) => {
-                let mut bytes = [key.to_le_bytes(), self.base.to_le_bytes()].concat();
-                bytes.extend(zstd::encode_all(&raw[..], 1)?);
+            Some(packed) => {
+                let mut bytes = Vec::with_capacity(packed.len() + 16);
+                bytes.extend(key.to_le_bytes());
+                bytes.extend(self.base.to_le_bytes());
+                bytes.extend(packed);
                 write_atomic(&snapshots, &bytes)?;
             }
             None => {

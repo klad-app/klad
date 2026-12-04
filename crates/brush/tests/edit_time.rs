@@ -592,27 +592,27 @@ fn snapshot_io_time() {
     let (replay, _, _) = CelReplay::replay(w, h, marks, &brushes).unwrap();
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
     let t = Instant::now();
-    let raw = replay.encode_snapshots().unwrap();
+    let packed = replay.encode_snapshots().unwrap();
     let encoded = ms(t);
+    let kept = packed.clone();
     let t = Instant::now();
-    let packed = zstd::encode_all(&raw[..], 1).unwrap();
-    let compressed = ms(t);
-    let t = Instant::now();
-    let unpacked = zstd::decode_all(&packed[..]).unwrap();
-    let decompressed = ms(t);
-    let t = Instant::now();
-    let keys = replay.keys().to_vec();
-    let mut reopened = CelReplay::from_cache(w, h, keys, replay.footprints().to_vec())
+    let mut reopened = CelReplay::from_cache(w, h, replay.keys().to_vec(), replay.footprints().to_vec())
         .with_marks(replay.marks().to_vec())
         .unwrap()
-        .with_stored(move || Some(unpacked.clone()));
+        .with_stored(move || Some(kept.clone()));
     let mut raster = klad_brush::Raster::new(w, h);
-    let marks = replay.marks().to_vec();
-    let _ = reopened.update(&mut raster, marks, &brushes);
+    let _ = reopened.update(&mut raster, replay.marks().to_vec(), &brushes);
     let pulled = ms(t);
+    let t = Instant::now();
+    let again = reopened.encode_snapshots().unwrap();
+    let copied = ms(t);
     println!(
-        "snapshots {} MB raw, {} MB packed; encode {encoded:.0} ms, zstd {compressed:.0} ms, unzstd {decompressed:.0} ms, read back {pulled:.0} ms",
-        raw.len() >> 20,
-        packed.len() >> 20
+        "snapshots {} MB in memory, {} MB in the file; packing them all {encoded:.0} ms, reading back {pulled:.0} ms, writing back unchanged {copied:.0} ms ({})",
+        replay.checkpoint_bytes() >> 20,
+        packed.len() >> 20,
+        match again == packed {
+            true => "the same bytes",
+            false => "other bytes",
+        }
     );
 }

@@ -1,6 +1,7 @@
 use crate::brush::{Brush, BrushSet, StrokeBlend};
 use crate::engine::{blend_colours, blend_coverage, draw_stroke_on, land_body, land_stroke, stroke_blend};
 use crate::fill::{fill_tile, paint_fill_where};
+use crate::snaps::Piece;
 use crate::tiles::{Mode, Raster, StrokeBuffer, TILE};
 use anyhow::Result;
 use half::f16;
@@ -146,7 +147,7 @@ enum Layer {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Part(Vec<Option<Arc<Vec<f16>>>>);
+pub(crate) struct Part(Vec<Option<Piece>>);
 
 impl Part {
     fn empty(rect: Rect) -> Self {
@@ -154,20 +155,21 @@ impl Part {
     }
 
     fn get(&self, slot: usize) -> Option<&[f16]> {
-        self.0.get(slot).and_then(|t| t.as_deref()).map(|v| &v[..])
+        self.0.get(slot).and_then(Option::as_ref).map(Piece::get)
     }
 
     fn make(&mut self, slot: usize, len: usize) -> &mut [f16] {
-        let tile: &mut Vec<f16> = Arc::make_mut(self.0[slot].get_or_insert_with(|| Arc::new(vec![f16::ZERO; len])));
-        &mut tile[..]
+        self.0[slot]
+            .get_or_insert_with(|| Piece::new(vec![f16::ZERO; len]))
+            .make()
     }
 
     fn zero(&self) -> bool {
-        self.0.iter().flatten().all(|t| t.iter().all(|v| *v == f16::ZERO))
+        self.0.iter().flatten().all(|p| p.get().iter().all(|v| *v == f16::ZERO))
     }
 
-    pub(crate) fn tiles(&self) -> impl Iterator<Item = &Arc<Vec<f16>>> {
-        self.0.iter().flatten()
+    pub(crate) fn sizes(&self) -> impl Iterator<Item = ((usize, usize), usize)> {
+        self.0.iter().flatten().map(|p| (p.key(), p.len()))
     }
 }
 
@@ -197,7 +199,7 @@ impl Held {
         &self.layers
     }
 
-    pub(crate) fn write(&self, out: &mut Vec<u8>, index: &mut dyn FnMut(&Arc<Vec<f16>>) -> u32) {
+    pub(crate) fn write<'a>(&'a self, out: &mut Vec<u8>, index: &mut dyn FnMut(&'a Piece) -> u32) {
         let r = self.rect;
         [self.id as usize, self.first, r.x0, r.y0, r.x1, r.y1, self.targets.len()]
             .iter()
@@ -212,7 +214,11 @@ impl Held {
         });
     }
 
-    pub(crate) fn read(word: &mut dyn FnMut() -> Option<u32>, tiles: &[Arc<Vec<f16>>], cols: usize) -> Option<Self> {
+    pub(crate) fn read(
+        word: &mut dyn FnMut() -> Option<u32>,
+        tile: &mut dyn FnMut(usize) -> Option<Piece>,
+        cols: usize,
+    ) -> Option<Self> {
         let mut next = || word().map(|v| v as usize);
         let (id, first) = (next()? as u32, next()?);
         let rect = Rect {
@@ -239,8 +245,8 @@ impl Held {
                     i if i == u32::MAX as usize => Some(None),
                     i => {
                         let (_, piece) = rect.piece(t, cols)?;
-                        let tile = tiles.get(i)?;
-                        (tile.len() == piece.area() * 4).then(|| Some(tile.clone()))
+                        let tile = tile(i)?;
+                        (tile.len() == piece.area() * 4).then_some(Some(tile))
                     }
                 })
                 .collect::<Option<Vec<_>>>()

@@ -1,7 +1,8 @@
 use crate::brush::{BrushSet, StrokeBlend};
 use crate::engine::{arc_length, commit, draw_stroke_on, land_stroke};
 use crate::fill::{fill_tiles, paint_fill_where};
-use crate::scope::{Held, Scope, Shares};
+use crate::scope::{Scope, Shares};
+use crate::snaps::{self, Chunks, Decoded, Slot};
 use crate::tiles::{Raster, StrokeBuffer, TILE, TILE_PX, Tile};
 use anyhow::Result;
 use half::f16;
@@ -20,8 +21,6 @@ pub const SHARE_BUDGET: usize = 64 << 20;
 pub(crate) const WORK: f32 = 40.0;
 const KEEP: usize = 6;
 const FILL_COST: f32 = 20.0;
-const SNAPSHOTS: &[u8; 4] = b"KSN2";
-const SNAPSHOTS_BEFORE: &[u8; 4] = b"KSN1";
 
 #[cfg(not(test))]
 fn work_every() -> f32 {
@@ -67,116 +66,22 @@ fn cost_in(mark: &Mark, brushes: &BrushSet) -> f32 {
 }
 
 #[derive(Clone)]
-struct Checkpoint {
-    at: usize,
-    tiles: Vec<Tile>,
-    shares: Shares,
+pub(crate) struct Checkpoint {
+    pub(crate) at: usize,
+    pub(crate) tiles: Vec<Slot>,
+    pub(crate) shares: Shares,
 }
 
 type Read = Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
 
-struct Kept {
-    len: usize,
-    hash: u64,
-    work: f32,
-    checkpoints: Vec<Checkpoint>,
-}
-
 struct Stored {
     read: Read,
-    kept: OnceLock<Option<Kept>>,
+    kept: OnceLock<Option<Decoded>>,
 }
 
 fn keys_hash(keys: &[(u32, u64)]) -> u64 {
     keys.iter().fold(FNV_OFFSET, |h, (id, f)| {
         fnv(fnv(h, &id.to_le_bytes()), &f.to_le_bytes())
-    })
-}
-
-fn decode_snapshots(bytes: &[u8], tiles: usize, cols: usize) -> Option<Kept> {
-    let mut at = 0usize;
-    let mut take = |n: usize| -> Option<&[u8]> {
-        let part = bytes.get(at..at + n)?;
-        at += n;
-        Some(part)
-    };
-    let magic = take(4)?;
-    let erasers = match magic {
-        m if m == SNAPSHOTS => true,
-        m if m == SNAPSHOTS_BEFORE => false,
-        _ => return None,
-    };
-    let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])) as usize;
-    let len = word(take(4)?);
-    let hash = u64::from_le_bytes(take(8)?.try_into().ok()?);
-    let work = f32::from_le_bytes(take(4)?.try_into().ok()?);
-    if word(take(4)?) != tiles {
-        return None;
-    }
-    let (colours, heights, count) = (word(take(4)?), word(take(4)?), word(take(4)?));
-    let tables: Vec<(usize, Vec<(u32, u32)>)> = (0..count)
-        .map(|_| {
-            let at = word(take(4)?);
-            let table = (0..tiles)
-                .map(|_| Some((word(take(4)?) as u32, word(take(4)?) as u32)))
-                .collect::<Option<Vec<_>>>()?;
-            Some((at, table))
-        })
-        .collect::<Option<_>>()?;
-    let mut planes = |n: usize, channels: usize| -> Option<Vec<Arc<[f16]>>> {
-        (0..n)
-            .map(|_| {
-                let raw = take(TILE_PX * channels * 2)?;
-                Some(Arc::from(bytemuck::pod_collect_to_vec::<u8, f16>(raw)))
-            })
-            .collect()
-    };
-    let colour = planes(colours, 4)?;
-    let height = planes(heights, 1)?;
-    let pick = |planes: &[Arc<[f16]>], i: u32| match i {
-        u32::MAX => Some(None),
-        i => planes.get(i as usize).map(|t| Some(t.clone())),
-    };
-    let mut shares: Vec<Shares> = vec![Shares::default(); tables.len()];
-    if erasers {
-        let count = word(take(4)?);
-        let pieces = (0..count)
-            .map(|_| {
-                let len = word(take(4)?);
-                let raw = take(len * 2)?;
-                Some(Arc::new(bytemuck::pod_collect_to_vec::<u8, f16>(raw)))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        shares = (0..tables.len())
-            .map(|_| {
-                let held = word(take(4)?);
-                let mut next = || take(4).map(word).map(|v| v as u32);
-                (0..held)
-                    .map(|_| Held::read(&mut next, &pieces, cols))
-                    .collect::<Option<Vec<_>>>()
-                    .map(Arc::new)
-            })
-            .collect::<Option<Vec<_>>>()?;
-    }
-    let checkpoints = tables
-        .into_iter()
-        .zip(shares)
-        .map(|((at, table), shares)| {
-            let tiles = table
-                .into_iter()
-                .map(|(c, h)| Some((pick(&colour, c)?, pick(&height, h)?)))
-                .collect::<Option<Vec<Tile>>>()?;
-            Some(Checkpoint { at, tiles, shares })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let ordered = checkpoints.windows(2).all(|w| w[0].at < w[1].at)
-        && checkpoints.first().is_none_or(|c| c.at > 0)
-        && checkpoints.last().is_none_or(|c| c.at <= len);
-    ordered.then_some(Kept {
-        len,
-        hash,
-        work,
-        checkpoints,
     })
 }
 
@@ -190,6 +95,7 @@ pub struct CelReplay {
     checkpoints: Vec<Checkpoint>,
     work: f32,
     stored: Option<Arc<Stored>>,
+    chunks: Option<Arc<Chunks>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -368,6 +274,7 @@ impl CelReplay {
             }],
             work: 0.0,
             stored: None,
+            chunks: None,
         }
     }
 
@@ -384,71 +291,12 @@ impl CelReplay {
         if kept.is_empty() {
             return None;
         }
-        let tiles = self.checkpoints[0].tiles.len();
-        let mut colours: Vec<Arc<[f16]>> = Vec::new();
-        let mut heights: Vec<Arc<[f16]>> = Vec::new();
-        let mut seen: BTreeMap<(bool, usize), u32> = BTreeMap::new();
-        let mut index = |plane: &Option<Arc<[f16]>>, height: bool, list: &mut Vec<Arc<[f16]>>| -> u32 {
-            match plane {
-                None => u32::MAX,
-                Some(data) => *seen
-                    .entry((height, Arc::as_ptr(data) as *const f16 as usize))
-                    .or_insert_with(|| {
-                        list.push(data.clone());
-                        list.len() as u32 - 1
-                    }),
-            }
-        };
-        let tables: Vec<(usize, Vec<(u32, u32)>)> = kept
-            .iter()
-            .map(|c| {
-                let table = c
-                    .tiles
-                    .iter()
-                    .map(|(colour, height)| (index(colour, false, &mut colours), index(height, true, &mut heights)))
-                    .collect();
-                (c.at, table)
-            })
-            .collect();
-        let mut out = SNAPSHOTS.to_vec();
-        out.extend((self.keys.len() as u32).to_le_bytes());
-        out.extend(keys_hash(&self.keys).to_le_bytes());
-        out.extend(self.work.to_le_bytes());
-        [tiles, colours.len(), heights.len(), tables.len()]
-            .iter()
-            .for_each(|n| out.extend((*n as u32).to_le_bytes()));
-        tables.iter().for_each(|(at, table)| {
-            out.extend((*at as u32).to_le_bytes());
-            table.iter().for_each(|(c, h)| {
-                out.extend(c.to_le_bytes());
-                out.extend(h.to_le_bytes());
-            });
-        });
-        colours
-            .iter()
-            .chain(&heights)
-            .for_each(|data| out.extend_from_slice(bytemuck::cast_slice(&data[..])));
-        let mut pieces: Vec<Arc<Vec<f16>>> = Vec::new();
-        let mut known: BTreeMap<usize, u32> = BTreeMap::new();
-        let mut held = Vec::new();
-        kept.iter().for_each(|c| {
-            held.extend((c.shares.len() as u32).to_le_bytes());
-            c.shares.iter().for_each(|h| {
-                h.write(&mut held, &mut |tile| {
-                    *known.entry(Arc::as_ptr(tile) as usize).or_insert_with(|| {
-                        pieces.push(tile.clone());
-                        pieces.len() as u32 - 1
-                    })
-                })
-            });
-        });
-        out.extend((pieces.len() as u32).to_le_bytes());
-        pieces.iter().for_each(|p| {
-            out.extend((p.len() as u32).to_le_bytes());
-            out.extend_from_slice(bytemuck::cast_slice(&p[..]));
-        });
-        out.extend(held);
-        Some(out)
+        snaps::encode(
+            (self.keys.len(), keys_hash(&self.keys), self.work),
+            self.checkpoints[0].tiles.len(),
+            &kept,
+            self.chunks.as_deref(),
+        )
     }
 
     fn pull(&mut self) {
@@ -457,7 +305,7 @@ impl CelReplay {
         };
         let tiles = self.checkpoints[0].tiles.len();
         let kept = stored.kept.get_or_init(|| {
-            (stored.read)().and_then(|bytes| decode_snapshots(&bytes, tiles, (self.width as usize).div_ceil(TILE)))
+            (stored.read)().and_then(|bytes| snaps::decode(bytes, tiles, (self.width as usize).div_ceil(TILE)))
         });
         let Some(kept) = kept
             .as_ref()
@@ -469,6 +317,7 @@ impl CelReplay {
         if later.is_empty() {
             self.work += kept.work;
         }
+        self.chunks = Some(kept.chunks.clone());
         self.checkpoints.extend(kept.checkpoints.iter().cloned());
         self.checkpoints.extend(later);
         self.thin();
@@ -578,7 +427,7 @@ impl CelReplay {
         let mut tiles = last.tiles.clone();
         changed
             .iter()
-            .for_each(|&t| tiles[t as usize] = raster.tile(t as usize));
+            .for_each(|&t| tiles[t as usize] = snaps::slot(raster.tile(t as usize)));
         self.checkpoints.push(Checkpoint {
             at: self.keys.len(),
             tiles,
@@ -631,6 +480,7 @@ impl CelReplay {
         self.checkpoints.truncate(1);
         self.work = 0.0;
         self.stored = None;
+        self.chunks = None;
     }
 
     pub fn checkpoint_bytes(&self) -> usize {
@@ -638,13 +488,13 @@ impl CelReplay {
     }
 
     pub fn tile_bytes(&self) -> usize {
-        let unique: BTreeSet<(usize, usize)> = self
+        let unique: BTreeSet<((usize, usize), usize)> = self
             .checkpoints
             .iter()
             .flat_map(|c| c.tiles.iter())
             .flat_map(|(colour, height)| {
-                let colour = colour.as_ref().map(|t| (Arc::as_ptr(t) as *const f16 as usize, 4));
-                let height = height.as_ref().map(|t| (Arc::as_ptr(t) as *const f16 as usize, 1));
+                let colour = colour.as_ref().map(|p| (p.key(), 4));
+                let height = height.as_ref().map(|p| (p.key(), 1));
                 colour.into_iter().chain(height)
             })
             .collect();
@@ -652,12 +502,11 @@ impl CelReplay {
     }
 
     pub fn share_bytes(&self) -> usize {
-        let unique: BTreeMap<usize, usize> = self
+        let unique: BTreeMap<(usize, usize), usize> = self
             .checkpoints
             .iter()
             .flat_map(|c| c.shares.iter())
-            .flat_map(|h| h.parts().iter().flat_map(|p| p.tiles()))
-            .map(|t| (Arc::as_ptr(t) as usize, t.len()))
+            .flat_map(|h| h.parts().iter().flat_map(|p| p.sizes()))
             .collect();
         unique.values().sum::<usize>() * std::mem::size_of::<f16>()
     }
@@ -717,7 +566,10 @@ impl CelReplay {
         let before: BTreeSet<usize> = raster.occupied().map(|(i, _)| i).collect();
         let start = self.checkpoints[base].at;
         let origin = self.checkpoints[base].tiles.clone();
-        origin.iter().enumerate().for_each(|(t, tile)| put(raster, t, tile));
+        origin
+            .iter()
+            .enumerate()
+            .for_each(|(t, slot)| put(raster, t, &snaps::tile(slot)));
         self.checkpoints.truncate(base + 1);
         self.keys.truncate(start);
         self.footprints.truncate(start);
@@ -998,7 +850,7 @@ impl CelReplay {
         });
         (0..tiles)
             .filter(|&t| dirty[t])
-            .for_each(|t| put(raster, t, &origin[t]));
+            .for_each(|t| put(raster, t, &snaps::tile(&origin[t])));
         let positions: Vec<usize> = kept
             .iter()
             .enumerate()
@@ -1017,7 +869,7 @@ impl CelReplay {
             .peekable();
         let mut snapshots: Vec<Checkpoint> = Vec::new();
         let snapshot = |at: usize,
-                        (old, held): (Vec<Tile>, Shares),
+                        (old, held): (Vec<Slot>, Shares),
                         dirty: &[bool],
                         raster: &Raster,
                         scope: &Scope,
@@ -1028,7 +880,7 @@ impl CelReplay {
             let mut tiles = old;
             (0..dirty.len())
                 .filter(|&t| dirty[t])
-                .for_each(|t| tiles[t] = raster.tile(t));
+                .for_each(|t| tiles[t] = snaps::slot(raster.tile(t)));
             let shares = scope.merged(at, &held, dirty, &|id| place.get(&id).is_some_and(|&i| i < at));
             out.push(Checkpoint { at, tiles, shares });
         };
@@ -1080,7 +932,7 @@ impl CelReplay {
                 let mut only = vec![false; tiles];
                 fresh.iter().for_each(|&t| {
                     only[t] = true;
-                    put(raster, t, &origin[t]);
+                    put(raster, t, &snaps::tile(&origin[t]));
                 });
                 catchup.set_mask(Some(only.clone()));
                 (start..i)
@@ -1544,7 +1396,7 @@ mod tests {
         let (fresh, raster, _) = CelReplay::replay(w, h, all.clone(), &kit).unwrap();
         let near = beside_an_eraser(&all, &erasers, &fresh);
         let bytes = fresh.encode_snapshots().expect("snapshots to keep");
-        assert_eq!(&bytes[..4], SNAPSHOTS);
+        assert_eq!(&bytes[..4], snaps::MAGIC);
         let reopened = |bytes: Vec<u8>| {
             CelReplay::from_cache(w, h, fresh.keys().to_vec(), fresh.footprints().to_vec())
                 .with_marks(all.clone())
@@ -1562,14 +1414,55 @@ mod tests {
             "after reopening it restarts near the stroke: {done:?}"
         );
         let mut older = bytes;
-        older[..4].copy_from_slice(SNAPSHOTS_BEFORE);
+        older[..4].copy_from_slice(b"KSN2");
         let mut cel = reopened(older);
         let mut drawn = raster.clone();
         cel.update(&mut drawn, moved, &kit).unwrap();
         assert_eq!(
             drawn.hash(),
             expected,
-            "snapshots from before still open, without the erasers"
+            "a snapshot file of another version is left alone"
+        );
+    }
+
+    #[test]
+    fn kept_snapshots_load_only_what_an_edit_reads_and_go_back_unchanged() {
+        let (w, h, kit, all, erasers) = erased_layer();
+        let (fresh, raster, _) = CelReplay::replay(w, h, all.clone(), &kit).unwrap();
+        let bytes = fresh.encode_snapshots().expect("snapshots to keep");
+        let reopened = |bytes: Vec<u8>, marks: &[Mark], keys: &CelReplay| {
+            CelReplay::from_cache(w, h, keys.keys().to_vec(), keys.footprints().to_vec())
+                .with_marks(marks.to_vec())
+                .unwrap()
+                .with_stored(move || Some(bytes.clone()))
+        };
+        let mut same = reopened(bytes.clone(), &all, &fresh);
+        let mut drawn = raster.clone();
+        same.update(&mut drawn, all.clone(), &kit).unwrap();
+        assert_eq!(
+            same.encode_snapshots().as_ref(),
+            Some(&bytes),
+            "unchanged snapshots are written back as they were"
+        );
+        let near = beside_an_eraser(&all, &erasers, &fresh);
+        let moved = edited(&all, vec![shifted(vec![near], 6.0, -3.0)]);
+        let mut cel = reopened(bytes.clone(), &all, &fresh);
+        let mut drawn = raster.clone();
+        cel.update(&mut drawn, moved.clone(), &kit).unwrap();
+        assert_eq!(drawn.hash(), replay(w, h, &moved, &kit).unwrap().raster.hash());
+        let (loaded, chunks) = cel.chunks.as_ref().unwrap().loaded();
+        assert!(
+            loaded * 4 < chunks,
+            "an edit near the end reads only some of the file: {loaded} of {chunks}"
+        );
+        let after = cel.encode_snapshots().expect("snapshots to keep");
+        let again = edited(&moved, vec![shifted(vec![near], -4.0, 2.0)]);
+        let mut next = reopened(after, &moved, &cel);
+        next.update(&mut drawn, again.clone(), &kit).unwrap();
+        assert_eq!(
+            drawn.hash(),
+            replay(w, h, &again, &kit).unwrap().raster.hash(),
+            "snapshots written back after an edit redraw the next one to the same pixels"
         );
     }
 
