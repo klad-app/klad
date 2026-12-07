@@ -205,6 +205,7 @@ impl Journey {
         let started = Instant::now();
         let waiting = |ed: &Editor| {
             !ed.canvas_current()
+                || ed.scene.redrawing()
                 || !ed.jobs.is_empty()
                 || ed
                     .preview

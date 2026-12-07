@@ -866,11 +866,15 @@ impl Bundle {
             }
             MarkChange::Add(_) => {
                 let from = marks.len();
-                markedit::apply(marks, change, cel, doc.mark_ids(cel))?;
+                markedit::apply(marks, change, cel, doc.mark_ids(cel), |_| None)?;
                 self.attach_added(marks, from)
             }
             _ => {
-                let alone = markedit::apply_following(marks, change, cel, doc.mark_ids(cel))?;
+                let defs = match strokes_of(marks).any(|s| !s.on.is_empty()) {
+                    true => self.brush_defs(strokes_of(marks).map(|s| s.brush.as_str()))?,
+                    false => BTreeMap::new(),
+                };
+                let alone = markedit::apply_following(marks, change, cel, doc.mark_ids(cel), |id| defs.get(id))?;
                 self.reattach(marks, &alone)
             }
         }

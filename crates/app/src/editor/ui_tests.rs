@@ -4801,6 +4801,197 @@ fn erasers_follow_their_strokes_and_attached_only_and_detach_reach_them() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
+fn smudged_sample(name: &str) -> PathBuf {
+    let path = sample(name);
+    Bundle::open(&path)
+        .unwrap()
+        .apply(
+            &parse_lines(
+                r##"{"op":"stroke","layer":"l6","path":"M300 330 L480 330","size":20}
+{"op":"stroke","layer":"l6","path":"M300 370 L480 370","size":20}
+{"op":"stroke","layer":"l6","brush":"smudge","path":"M280 300 L500 400","size":80}"##,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    path
+}
+
+fn redraws_held(h: &mut Harness<'static, Editor>, held: bool) {
+    let scene = &mut h.state_mut().scene;
+    scene.redraw_wait = Some(std::time::Duration::ZERO);
+    scene.hold.store(held, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn drawn_as_replayed(h: &mut Harness<'static, Editor>) {
+    settle(h, |ed| !ed.scene.redrawing() && ed.preview.is_none());
+    canvas_shows_the_committed_picture(h);
+    let ed = h.state();
+    let on_disk = ed.scene.bundle.read_marks("l6", "c6").unwrap();
+    assert_eq!(
+        ed.scene.marks_of("c6"),
+        &on_disk[..],
+        "the editor holds the marks on disk"
+    );
+    let replayed = klad_brush::replay(512, 384, &on_disk, &ed.brushes).unwrap().raster;
+    assert_eq!(
+        ed.scene.active_raster().unwrap().hash(),
+        replayed.hash(),
+        "the layer landed as a full replay draws it"
+    );
+}
+
+#[test]
+fn a_slow_redraw_keeps_the_moved_picture_holds_the_pen_and_lands_as_a_full_replay() {
+    let path = smudged_sample("redraw-behind");
+    let mut h = harness(editor(&path), vec2(1440.0, 1000.0));
+    activate(&mut h, "lines");
+    redraws_held(&mut h, true);
+    let ids: Vec<u32> = h.state().scene.marks_of("c6").iter().map(|m| m.id()).collect();
+    let one = ids[ids.len() - 3];
+    h.state_mut().tool = Tool::Strokes;
+    h.state_mut().picked = Some(Picked::whole("c6".into(), vec![one]));
+    h.run_steps(2);
+    let at = on_screen(&h, 390.0, 330.0);
+    drag(&mut h, at, at + vec2(60.0, 0.0));
+    h.run_steps(3);
+    assert!(h.state().scene.redrawing(), "the layer redraws behind the window");
+    assert!(
+        h.state().preview.as_ref().is_some_and(|p| p.finish.is_some()),
+        "the moved picture stays on the canvas until the redraw lands"
+    );
+    let moved = h.state().scene.marks_of("c6")[ids.len() - 3].bounds().unwrap();
+    assert!(
+        moved[0] > 330.0,
+        "the stroke is already where it was dropped: {moved:?}"
+    );
+    let count = ids.len();
+    h.state_mut().tool = Tool::Brush;
+    let from = on_screen(&h, 100.0, 100.0);
+    drag(&mut h, from, from + vec2(80.0, 40.0));
+    let said = h.state().messages.latest().map(|m| m.text.clone()).unwrap_or_default();
+    assert_eq!(said, "lines is still redrawing; draw again in a moment");
+    assert_eq!(
+        h.state().scene.marks_of("c6").len(),
+        count,
+        "the pen waits for the redraw"
+    );
+    redraws_held(&mut h, false);
+    drawn_as_replayed(&mut h);
+    drag(&mut h, from, from + vec2(80.0, 40.0));
+    settle(&mut h, |ed| ed.live.is_none() && !ed.scene.redrawing());
+    assert_eq!(
+        h.state().scene.marks_of("c6").len(),
+        count + 1,
+        "after it lands the pen draws"
+    );
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn edits_during_a_slow_redraw_land_in_order_and_undo_takes_back_the_right_step() {
+    let path = smudged_sample("redraw-queue");
+    let mut h = harness(editor(&path), vec2(1440.0, 1000.0));
+    activate(&mut h, "lines");
+    let ids: Vec<u32> = h.state().scene.marks_of("c6").iter().map(|m| m.id()).collect();
+    let one = ids[ids.len() - 3];
+    let at = |h: &Harness<'static, Editor>| h.state().scene.marks_of("c6")[ids.len() - 3].bounds().unwrap()[0];
+    let start = at(&h);
+    h.state_mut().tool = Tool::Strokes;
+    h.state_mut().picked = Some(Picked::whole("c6".into(), vec![one]));
+    h.run_steps(2);
+    redraws_held(&mut h, true);
+    h.state_mut().invoke(Cmd::NudgeRight).unwrap();
+    h.run_steps(1);
+    h.state_mut().invoke(Cmd::NudgeRight).unwrap();
+    h.run_steps(1);
+    assert!(h.state().scene.redrawing());
+    assert_eq!(at(&h), start + 2.0, "both nudges are in");
+    h.state_mut().invoke(Cmd::Undo).unwrap();
+    h.run_steps(1);
+    assert_eq!(at(&h), start + 1.0, "undo took back the second nudge");
+    assert!(h.state().scene.redrawing(), "the first nudge is still drawing");
+    redraws_held(&mut h, false);
+    drawn_as_replayed(&mut h);
+    let on_disk = h.state().scene.bundle.read_marks("l6", "c6").unwrap();
+    assert_eq!(on_disk[ids.len() - 3].bounds().unwrap()[0], start + 1.0);
+
+    let before = h.state().scene.active_raster().unwrap().hash();
+    redraws_held(&mut h, true);
+    h.state_mut().invoke(Cmd::NudgeRight).unwrap();
+    h.run_steps(1);
+    assert!(h.state().scene.redrawing());
+    h.state_mut().invoke(Cmd::Undo).unwrap();
+    h.run_steps(1);
+    assert!(
+        !h.state().scene.redrawing(),
+        "undo back to the picture on screen ends the redraw at once"
+    );
+    assert_eq!(h.state().scene.active_raster().unwrap().hash(), before);
+    redraws_held(&mut h, false);
+    drawn_as_replayed(&mut h);
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn a_smudge_over_two_strokes_comes_along_when_both_move_and_stays_when_one_does() {
+    let path = sample("smudge-stays");
+    Bundle::open(&path)
+        .unwrap()
+        .apply(
+            &parse_lines(
+                r##"{"op":"stroke","layer":"l6","path":"M300 330 L480 330","size":20}
+{"op":"stroke","layer":"l6","path":"M300 370 L480 370","size":20}
+{"op":"stroke","layer":"l6","brush":"smudge","path":"M390 300 L390 400","size":40}
+{"op":"stroke","layer":"l6","brush":"eraser","path":"M450 300 L450 400","size":16}"##,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut h = harness(editor(&path), vec2(1440.0, 1000.0));
+    activate(&mut h, "lines");
+    h.run_steps(3);
+    let ids: Vec<u32> = h.state().scene.marks_of("c6").iter().map(|m| m.id()).collect();
+    let (one, two, smudge, eraser) = (
+        ids[ids.len() - 4],
+        ids[ids.len() - 3],
+        ids[ids.len() - 2],
+        ids[ids.len() - 1],
+    );
+    assert_eq!(stroke_on(&h, smudge).unwrap().on, vec![one, two]);
+    assert_eq!(stroke_on(&h, eraser).unwrap().on, vec![one, two]);
+    h.state_mut().tool = Tool::Strokes;
+    let nudge = |h: &mut Harness<'static, Editor>, ids: Vec<u32>| {
+        h.state_mut().picked = Some(super::Picked {
+            cel: "c6".into(),
+            ids,
+            cut: None,
+            more: Vec::new(),
+        });
+        h.run_steps(2);
+        h.state_mut().invoke(Cmd::NudgeRight).unwrap();
+        h.run_steps(2);
+    };
+    let at = |h: &Harness<'static, Editor>| stroke_on(h, smudge).unwrap().samples[0].pos();
+    let start = at(&h);
+    nudge(&mut h, vec![one, two]);
+    assert_eq!(at(&h).0, start.0 + 1.0, "it comes along when both lines move");
+    let count = h.state().scene.marks_of("c6").len();
+    nudge(&mut h, vec![one]);
+    assert_eq!(
+        h.state().scene.marks_of("c6").len(),
+        count + 1,
+        "moving one line copies the eraser, not the smudge"
+    );
+    assert_eq!(at(&h).0, start.0 + 1.0, "the smudge stays where it was painted");
+    assert_eq!(
+        stroke_on(&h, smudge).unwrap().on,
+        vec![two],
+        "and lets go of the line that moved"
+    );
+    let _ = std::fs::remove_dir_all(&path);
+}
+
 #[test]
 fn the_eraser_has_a_feather_slider_that_stays_and_reaches_its_strokes() {
     let path = sample("feather-eraser");

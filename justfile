@@ -89,8 +89,8 @@ ui-pictures:
 ui-time:
     cargo test --release -p klad-app -- --ignored ui_time_per_frame --nocapture
 
-drag-time bundle="":
-    KLAD_DRAG_BUNDLE={{bundle}} cargo test --release -p klad-app -- --ignored drag_time --nocapture
+drag-time bundle="" layer="":
+    KLAD_DRAG_BUNDLE="{{ if bundle == "" { "" } else { join(invocation_directory(), bundle) } }}" KLAD_DRAG_LAYER="{{layer}}" cargo test --release -p klad-app -- --ignored drag_time --nocapture
 
 journeys out="":
     cargo build -p klad-cli

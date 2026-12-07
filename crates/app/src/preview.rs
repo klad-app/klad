@@ -78,12 +78,17 @@ fn liftable(mark: &Mark, brushes: &BrushSet) -> bool {
     }
 }
 
-fn split(marks: &[Mark], chosen: &BTreeSet<u32>) -> (Vec<Mark>, Vec<Mark>) {
+fn split(marks: &[Mark], chosen: &BTreeSet<u32>, brushes: &BrushSet) -> (Vec<Mark>, Vec<Mark>) {
     let live: BTreeSet<u32> = marks.iter().map(Mark::id).collect();
-    let rides = |m: &Mark| m.as_stroke().is_some_and(|s| s.on.iter().any(|t| chosen.contains(t)));
     let only = |m: &Mark| {
         m.as_stroke()
             .is_some_and(|s| s.on.iter().filter(|t| live.contains(t)).all(|t| chosen.contains(t)))
+    };
+    let rides = |m: &Mark| {
+        m.as_stroke().is_some_and(|s| {
+            s.on.iter().any(|t| chosen.contains(t))
+                && (only(m) || klad_core::attach::splits(s, &|id: &str| brushes.def(id)))
+        })
     };
     let moving = marks
         .iter()
@@ -164,7 +169,7 @@ fn whole_cels(snap: &Snapshot, ids: &[String]) -> bool {
             by.iter().all(|(cel, chosen)| {
                 snap.cels
                     .get(cel)
-                    .is_some_and(|replay| split(replay.marks(), chosen).1.is_empty())
+                    .is_some_and(|replay| split(replay.marks(), chosen, &snap.brushes).1.is_empty())
             })
         })
 }
@@ -202,7 +207,7 @@ fn lift_whole(snap: &Snapshot, cel: &str, picked: [f32; 4], offset: [usize; 2]) 
 fn lift_cel(snap: &Snapshot, cel: &str, chosen: &BTreeSet<u32>) -> Option<Lift> {
     let replay = snap.cels.get(cel)?;
     let marks = replay.marks();
-    let (moving, staying) = split(marks, chosen);
+    let (moving, staying) = split(marks, chosen, &snap.brushes);
     let picked: Vec<&Mark> = marks.iter().filter(|m| chosen.contains(&m.id())).collect();
     let [x0, y0, x1, y1] = union(&picked)?;
     let (w, h) = (snap.bundle.doc.canvas.width, snap.bundle.doc.canvas.height);
@@ -646,6 +651,38 @@ mod tests {
     use super::*;
     use klad_core::markedit::address;
     use std::time::Instant;
+
+    #[test]
+    fn a_shared_smudge_stays_out_of_the_lifted_part_and_an_eraser_splits() {
+        let brushes = BrushSet::presets();
+        let line = |id: u32, brush: &str, from: (f32, f32), to: (f32, f32), on: Vec<u32>| {
+            let mut s = klad_core::stroke::Stroke::new(id, brush, [0.2, 0.2, 0.2, 1.0], 10.0, id)
+                .with_points(&[(from.0, from.1, 1.0), (to.0, to.1, 1.0)], 4.0);
+            s.on = on;
+            Mark::from(s)
+        };
+        let marks = vec![
+            line(1, "ink", (10.0, 50.0), (200.0, 50.0), vec![]),
+            line(2, "ink", (10.0, 90.0), (200.0, 90.0), vec![]),
+            line(3, "smudge", (100.0, 30.0), (100.0, 110.0), vec![1, 2]),
+            line(4, "eraser", (150.0, 30.0), (150.0, 110.0), vec![1, 2]),
+        ];
+        let ids = |marks: &[Mark]| marks.iter().map(Mark::id).collect::<Vec<_>>();
+        let (moving, staying) = split(&marks, &BTreeSet::from([1]), &brushes);
+        assert_eq!(
+            ids(&moving),
+            vec![1, 4],
+            "the eraser's copy goes with the line, the smudge does not"
+        );
+        assert_eq!(
+            ids(&staying),
+            vec![2, 3, 4],
+            "the smudge and the eraser stay with the other line"
+        );
+        let (moving, staying) = split(&marks, &BTreeSet::from([1, 2]), &brushes);
+        assert_eq!(ids(&moving), vec![1, 2, 3, 4], "everything goes when both lines move");
+        assert!(staying.is_empty());
+    }
 
     fn drawing(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("klad-lift-{name}-{}", std::process::id()));

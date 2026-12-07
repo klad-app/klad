@@ -1,6 +1,7 @@
 use crate::brush::{Brush, BrushSet, StrokeBlend};
 use crate::engine::{blend_colours, blend_coverage, draw_stroke_on, land_body, land_stroke, stroke_blend};
 use crate::fill::{fill_tile, paint_fill_where};
+use crate::snaps::Piece;
 use crate::tiles::{Mode, Raster, StrokeBuffer, TILE};
 use anyhow::Result;
 use half::f16;
@@ -10,6 +11,7 @@ use klad_core::fill::Fill;
 use klad_core::stroke::{Mark, Stroke};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect {
@@ -53,6 +55,24 @@ impl Rect {
 
     fn width(&self) -> usize {
         self.x1 - self.x0
+    }
+
+    fn area(&self) -> usize {
+        self.width() * (self.y1 - self.y0)
+    }
+
+    fn across(&self) -> usize {
+        (self.x1 - 1) / TILE + 1 - self.x0 / TILE
+    }
+
+    fn down(&self) -> usize {
+        (self.y1 - 1) / TILE + 1 - self.y0 / TILE
+    }
+
+    fn piece(&self, tile: usize, cols: usize) -> Option<(usize, Rect)> {
+        let piece = Rect::of_tile(tile, cols).meet(self)?;
+        let (tx, ty) = (tile % cols - self.x0 / TILE, tile / cols - self.y0 / TILE);
+        Some((ty * self.across() + tx, piece))
     }
 
     fn tiles(&self, cols: usize) -> impl Iterator<Item = usize> + use<> {
@@ -99,10 +119,24 @@ pub fn erases(stroke: &Stroke, brushes: &BrushSet) -> bool {
 
 #[derive(Clone, Debug)]
 struct Plan {
+    id: u32,
     at: usize,
     first: usize,
     targets: BTreeSet<u32>,
     rect: Rect,
+}
+
+impl Plan {
+    fn same(&self, held: &Held, early: &dyn Fn(u32) -> bool) -> bool {
+        self.id == held.id
+            && self.first == held.first
+            && self.rect == held.rect
+            && self
+                .targets
+                .iter()
+                .filter(|id| early(**id))
+                .eq(held.targets.iter().filter(|id| early(**id)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,23 +146,124 @@ enum Layer {
     Above,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Part(Vec<Option<Piece>>);
+
+impl Part {
+    fn empty(rect: Rect) -> Self {
+        Self(vec![None; rect.across() * rect.down()])
+    }
+
+    fn get(&self, slot: usize) -> Option<&[f16]> {
+        self.0.get(slot).and_then(Option::as_ref).map(Piece::get)
+    }
+
+    fn make(&mut self, slot: usize, len: usize) -> &mut [f16] {
+        self.0[slot]
+            .get_or_insert_with(|| Piece::new(vec![f16::ZERO; len]))
+            .make()
+    }
+
+    fn zero(&self) -> bool {
+        self.0.iter().flatten().all(|p| p.get().iter().all(|v| *v == f16::ZERO))
+    }
+
+    pub(crate) fn sizes(&self) -> impl Iterator<Item = ((usize, usize), usize)> {
+        self.0.iter().flatten().map(|p| (p.key(), p.len()))
+    }
+}
+
 #[derive(Clone)]
 struct Share {
     plan: usize,
-    below: Vec<f16>,
-    group: Vec<f16>,
-    above: Vec<f16>,
+    layers: [Part; 3],
 }
 
 impl Share {
-    fn layer(&mut self, layer: Layer) -> &mut Vec<f16> {
-        match layer {
-            Layer::Below => &mut self.below,
-            Layer::Group => &mut self.group,
-            Layer::Above => &mut self.above,
-        }
+    fn layer(&mut self, layer: Layer) -> &mut Part {
+        &mut self.layers[layer as usize]
     }
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Held {
+    id: u32,
+    first: usize,
+    targets: BTreeSet<u32>,
+    rect: Rect,
+    layers: [Part; 3],
+}
+
+impl Held {
+    pub(crate) fn parts(&self) -> &[Part; 3] {
+        &self.layers
+    }
+
+    pub(crate) fn write<'a>(&'a self, out: &mut Vec<u8>, index: &mut dyn FnMut(&'a Piece) -> u32) {
+        let r = self.rect;
+        [self.id as usize, self.first, r.x0, r.y0, r.x1, r.y1, self.targets.len()]
+            .iter()
+            .for_each(|v| out.extend((*v as u32).to_le_bytes()));
+        self.targets.iter().for_each(|id| out.extend(id.to_le_bytes()));
+        self.layers.iter().for_each(|part| {
+            out.extend((part.0.len() as u32).to_le_bytes());
+            part.0.iter().for_each(|tile| {
+                let i = tile.as_ref().map_or(u32::MAX, &mut *index);
+                out.extend(i.to_le_bytes());
+            });
+        });
+    }
+
+    pub(crate) fn read(
+        word: &mut dyn FnMut() -> Option<u32>,
+        tile: &mut dyn FnMut(usize) -> Option<Piece>,
+        cols: usize,
+    ) -> Option<Self> {
+        let mut next = || word().map(|v| v as usize);
+        let (id, first) = (next()? as u32, next()?);
+        let rect = Rect {
+            x0: next()?,
+            y0: next()?,
+            x1: next()?,
+            y1: next()?,
+        };
+        if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
+            return None;
+        }
+        let count = next()?;
+        let targets = (0..count)
+            .map(|_| next().map(|v| v as u32))
+            .collect::<Option<BTreeSet<u32>>>()?;
+        let slots: Vec<usize> = rect.tiles(cols).collect();
+        let mut part = || -> Option<Part> {
+            if next()? != slots.len() {
+                return None;
+            }
+            slots
+                .iter()
+                .map(|&t| match next()? {
+                    i if i == u32::MAX as usize => Some(None),
+                    i => {
+                        let (_, piece) = rect.piece(t, cols)?;
+                        let tile = tile(i)?;
+                        (tile.len() == piece.area() * 4).then_some(Some(tile))
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(Part)
+        };
+        let layers = [part()?, part()?, part()?];
+        Some(Self {
+            id,
+            first,
+            targets,
+            rect,
+            layers,
+        })
+    }
+}
+
+pub type Shares = Arc<Vec<Held>>;
 
 #[derive(Clone, Default)]
 pub struct Scope {
@@ -187,6 +322,7 @@ impl Scope {
                     reach = grown;
                 }
                 Some(Plan {
+                    id: m.id(),
                     at,
                     first,
                     targets,
@@ -212,13 +348,90 @@ impl Scope {
         }
     }
 
-    pub fn widen(&self, start: usize, dirty: &[bool], cols: usize) -> usize {
-        self.plans
+    pub fn crossing(&self, start: usize, dirty: &[bool], cols: usize) -> Vec<usize> {
+        (0..self.plans.len())
+            .filter(|&p| {
+                let plan = &self.plans[p];
+                plan.first < start && plan.at >= start && plan.rect.tiles(cols).any(|t| dirty[t])
+            })
+            .collect()
+    }
+
+    pub fn holds(&self, p: usize, held: &[Held], early: &dyn Fn(u32) -> bool) -> bool {
+        held.iter().any(|h| self.plans[p].same(h, early))
+    }
+
+    pub fn first(&self, p: usize) -> usize {
+        self.plans[p].first
+    }
+
+    fn open_at(&self, share: &Share, at: usize) -> bool {
+        let plan = &self.plans[share.plan];
+        plan.first < at && plan.at >= at
+    }
+
+    fn held(&self, share: &Share, layers: [Part; 3]) -> Held {
+        let plan = &self.plans[share.plan];
+        Held {
+            id: plan.id,
+            first: plan.first,
+            targets: plan.targets.clone(),
+            rect: plan.rect,
+            layers,
+        }
+    }
+
+    pub fn saved(&self, at: usize) -> Shares {
+        Arc::new(
+            self.open
+                .iter()
+                .filter(|s| self.open_at(s, at))
+                .map(|s| self.held(s, s.layers.clone()))
+                .collect(),
+        )
+    }
+
+    pub fn merged(&self, at: usize, old: &[Held], dirty: &[bool], early: &dyn Fn(u32) -> bool) -> Shares {
+        let cols = (self.width as usize).div_ceil(TILE);
+        Arc::new(
+            self.open
+                .iter()
+                .filter(|s| self.open_at(s, at))
+                .filter_map(|s| {
+                    let plan = &self.plans[s.plan];
+                    let before = old.iter().find(|h| plan.same(h, early))?;
+                    let slots: Vec<usize> = plan.rect.tiles(cols).collect();
+                    let layers = std::array::from_fn(|l| {
+                        Part(
+                            slots
+                                .iter()
+                                .enumerate()
+                                .map(|(slot, &t)| match dirty[t] {
+                                    true => s.layers[l].0[slot].clone(),
+                                    false => before.layers[l].0[slot].clone(),
+                                })
+                                .collect(),
+                        )
+                    });
+                    Some(self.held(s, layers))
+                })
+                .collect(),
+        )
+    }
+
+    pub fn restore(&mut self, start: usize, held: &[Held], early: &dyn Fn(u32) -> bool) {
+        self.open = self
+            .plans
             .iter()
-            .filter(|p| p.first < start && p.at >= start && p.rect.tiles(cols).any(|t| dirty[t]))
-            .map(|p| p.first)
-            .min()
-            .unwrap_or(start)
+            .enumerate()
+            .filter(|(_, p)| p.first < start && p.at >= start)
+            .filter_map(|(i, p)| {
+                held.iter().find(|h| p.same(h, early)).map(|h| Share {
+                    plan: i,
+                    layers: h.layers.clone(),
+                })
+            })
+            .collect();
     }
 
     fn before(&mut self, at: usize, raster: &Raster) {
@@ -227,29 +440,28 @@ impl Scope {
         while let Some(&p) = self.order.get(self.cursor).filter(|&&p| self.plans[p].first <= at) {
             self.cursor += 1;
             let plan = &self.plans[p];
-            if plan.at <= at {
+            if plan.at <= at || self.open.iter().any(|s| s.plan == p) {
                 continue;
             }
             let rect = plan.rect;
-            let size = rect.width() * (rect.y1 - rect.y0) * 4;
-            let mut below = vec![f16::ZERO; size];
-            rect.tiles(raster.cols).for_each(|t| {
-                let (Some(r), Some(src)) = (Rect::of_tile(t, raster.cols).meet(&rect), raster.at(t)) else {
+            let cols = raster.cols;
+            let mut below = Part::empty(rect);
+            rect.tiles(cols).for_each(|t| {
+                let (Some((slot, r)), Some(src)) = (rect.piece(t, cols), raster.at(t)) else {
                     return;
                 };
-                let (ox, oy) = ((t % raster.cols) * TILE, (t / raster.cols) * TILE);
+                let (ox, oy) = ((t % cols) * TILE, (t / cols) * TILE);
+                let px = below.make(slot, r.area() * 4);
                 (r.y0..r.y1).for_each(|y| {
                     let from = ((y - oy) * TILE + r.x0 - ox) * 4;
-                    let to = ((y - rect.y0) * rect.width() + r.x0 - rect.x0) * 4;
+                    let to = (y - r.y0) * r.width() * 4;
                     let n = r.width() * 4;
-                    below[to..to + n].copy_from_slice(&src[from..from + n]);
+                    px[to..to + n].copy_from_slice(&src[from..from + n]);
                 });
             });
             self.open.push(Share {
                 plan: p,
-                below,
-                group: vec![f16::ZERO; size],
-                above: vec![f16::ZERO; size],
+                layers: [below, Part::empty(rect), Part::empty(rect)],
             });
         }
     }
@@ -425,15 +637,15 @@ impl Scope {
         blend: StrokeBlend,
     ) {
         let rect = self.plans[self.open[k].plan].rect;
-        let Some(r) = rect.meet(&area) else {
+        let (Some(r), Some((slot, piece))) = (rect.meet(&area), rect.piece(tile, cols)) else {
             return;
         };
         let (ox, oy) = ((tile % cols) * TILE, (tile / cols) * TILE);
-        let px = self.open[k].layer(layer);
+        let px = self.open[k].layer(layer).make(slot, piece.area() * 4);
         (r.y0..r.y1).for_each(|y| {
             let at = (y - oy) * TILE + (r.x0 - ox);
             let n = r.width();
-            let row = ((y - rect.y0) * rect.width() + (r.x0 - rect.x0)) * 4;
+            let row = ((y - piece.y0) * piece.width() + (r.x0 - piece.x0)) * 4;
             let target = &mut px[row..row + n * 4];
             let cover = &coverage[at..at + n];
             match paint {
@@ -449,25 +661,29 @@ impl Scope {
         let cols = tmp.cols;
         let tiles: Vec<usize> = rect.tiles(cols).collect();
         let rows = |t: usize| {
-            let r = Rect::of_tile(t, cols).meet(&rect);
             let (ox, oy) = ((t % cols) * TILE, (t / cols) * TILE);
-            r.into_iter().flat_map(move |r| {
+            rect.piece(t, cols).into_iter().flat_map(move |(slot, r)| {
                 (r.y0..r.y1).map(move |y| {
                     (
+                        slot,
                         ((y - oy) * TILE + r.x0 - ox) * 4,
-                        ((y - rect.y0) * rect.width() + r.x0 - rect.x0) * 4,
+                        (y - r.y0) * r.width() * 4,
                         r.width() * 4,
                     )
                 })
             })
         };
-        let px = self.open[k].layer(layer);
-        if px.iter().all(|v| *v == f16::ZERO) {
+        let part = self.open[k].layer(layer);
+        if part.zero() {
             return;
         }
         tiles.iter().for_each(|&t| {
             let target = tmp.ensure(t);
-            rows(t).for_each(|(at, row, n)| target[at..at + n].copy_from_slice(&px[row..row + n]));
+            rows(t).for_each(|(slot, at, row, n)| {
+                if let Some(px) = part.get(slot) {
+                    target[at..at + n].copy_from_slice(&px[row..row + n]);
+                }
+            });
         });
         let mut buffer = StrokeBuffer::new(self.width, self.height);
         let mut only = vec![false; tmp.cols * tmp.rows];
@@ -478,9 +694,18 @@ impl Scope {
         buffer.set_mask(Some(only));
         draw_stroke_on(&mut buffer, brush, stroke, Some(&tmp));
         land_stroke(&mut tmp, &mut buffer, stroke, brush);
+        let bits = |v: &[f16]| -> Vec<u16> { v.iter().map(|x| x.to_bits()).collect() };
         tiles.iter().for_each(|&t| {
-            if let Some(src) = tmp.at(t) {
-                rows(t).for_each(|(at, row, n)| px[row..row + n].copy_from_slice(&src[at..at + n]));
+            let (Some(src), Some((slot, piece))) = (tmp.at(t), rect.piece(t, cols)) else {
+                return;
+            };
+            let changed = rows(t).any(|(_, at, row, n)| match part.get(slot) {
+                Some(px) => bits(&px[row..row + n]) != bits(&src[at..at + n]),
+                None => src[at..at + n].iter().any(|v| v.to_bits() != 0),
+            });
+            if changed {
+                let px = part.make(slot, piece.area() * 4);
+                rows(t).for_each(|(_, at, row, n)| px[row..row + n].copy_from_slice(&src[at..at + n]));
             }
         });
     }
@@ -523,16 +748,21 @@ impl Scope {
                 let c = coverage[(y - origin.1) * TILE + x - origin.0];
                 (c > 0.0).then_some(1.0 - c * alpha)
             };
-            if let (Some(r), Some(target)) = (rect.meet(&area), raster.at_mut(t)) {
+            if let (Some(r), Some(target), Some((slot, piece))) =
+                (rect.meet(&area), raster.at_mut(t), rect.piece(t, cols))
+            {
+                let layers = share.layers.each_ref().map(|l| l.get(slot));
                 (r.y0..r.y1).for_each(|y| {
                     (r.x0..r.x1).for_each(|x| {
                         let Some(keep) = keep_at(x, y) else {
                             return;
                         };
-                        let s = ((y - rect.y0) * rect.width() + x - rect.x0) * 4;
+                        let s = ((y - piece.y0) * piece.width() + x - piece.x0) * 4;
                         let px = ((y - origin.1) * TILE + x - origin.0) * 4;
-                        let get = |v: &[f16]| -> [f32; 4] { std::array::from_fn(|i| v[s + i].to_f32()) };
-                        let (below, group, above) = (get(&share.below), get(&share.group), get(&share.above));
+                        let get = |v: Option<&[f16]>| -> [f32; 4] {
+                            std::array::from_fn(|i| v.map_or(0.0, |v| v[s + i].to_f32()))
+                        };
+                        let (below, group, above) = (get(layers[0]), get(layers[1]), get(layers[2]));
                         let kept: [f32; 4] = std::array::from_fn(|i| group[i] * keep);
                         let under: [f32; 4] = std::array::from_fn(|i| kept[i] + below[i] * (1.0 - kept[3]));
                         (0..4).for_each(|i| target[px + i] = f16::from_f32(above[i] + under[i] * (1.0 - above[3])));
@@ -541,27 +771,30 @@ impl Scope {
             }
             self.open.iter_mut().zip(&reaches).for_each(|(other, (group, rest))| {
                 let theirs = self.plans[other.plan].rect;
-                let Some(r) = theirs.meet(&rect).and_then(|r| r.meet(&area)) else {
+                let (Some(r), Some((slot, piece))) =
+                    (theirs.meet(&rect).and_then(|r| r.meet(&area)), theirs.piece(t, cols))
+                else {
                     return;
                 };
-                (r.y0..r.y1).for_each(|y| {
-                    (r.x0..r.x1).for_each(|x| {
-                        let Some(keep) = keep_at(x, y) else {
+                [(*group, Layer::Group), (*rest, Layer::Above), (*rest, Layer::Below)]
+                    .into_iter()
+                    .filter(|(on, _)| *on)
+                    .for_each(|(_, layer)| {
+                        let part = other.layer(layer);
+                        if part.get(slot).is_none() {
                             return;
-                        };
-                        let o = ((y - theirs.y0) * theirs.width() + x - theirs.x0) * 4;
-                        let scale = |v: &mut [f16]| {
-                            (0..4).for_each(|i| v[o + i] = f16::from_f32(v[o + i].to_f32() * keep));
-                        };
-                        if *group {
-                            scale(&mut other.group);
                         }
-                        if *rest {
-                            scale(&mut other.above);
-                            scale(&mut other.below);
-                        }
+                        let v = part.make(slot, piece.area() * 4);
+                        (r.y0..r.y1).for_each(|y| {
+                            (r.x0..r.x1).for_each(|x| {
+                                let Some(keep) = keep_at(x, y) else {
+                                    return;
+                                };
+                                let o = ((y - piece.y0) * piece.width() + x - piece.x0) * 4;
+                                (0..4).for_each(|i| v[o + i] = f16::from_f32(v[o + i].to_f32() * keep));
+                            });
+                        });
                     });
-                });
             });
             land_body(raster, buffer, t, color, opacity, StrokeBlend::Erase);
         });
@@ -835,7 +1068,14 @@ mod tests {
                     ..Default::default()
                 },
             };
-            markedit::apply(&mut marks, &mut change, "c1", Default::default()).unwrap();
+            markedit::apply(
+                &mut marks,
+                &mut change,
+                "c1",
+                Default::default(),
+                klad_core::brushes::library_def,
+            )
+            .unwrap();
             let scoped = render(&marks, &brushes);
             let biting = render(&loose(&marks), &brushes);
             let (x, y) = (400, 215);
@@ -896,7 +1136,14 @@ mod tests {
                 ..Default::default()
             },
         };
-        markedit::apply(&mut marks, &mut change, "c1", Default::default()).unwrap();
+        markedit::apply(
+            &mut marks,
+            &mut change,
+            "c1",
+            Default::default(),
+            klad_core::brushes::library_def,
+        )
+        .unwrap();
         let scoped = render(&marks, &brushes);
         let below = render(&marks[..1], &brushes);
         let mut group = render(&marks[1..3], &brushes);
@@ -939,7 +1186,14 @@ mod tests {
                 ..Default::default()
             },
         };
-        markedit::apply(&mut edited, &mut change, "c1", Default::default()).unwrap();
+        markedit::apply(
+            &mut edited,
+            &mut change,
+            "c1",
+            Default::default(),
+            klad_core::brushes::library_def,
+        )
+        .unwrap();
         assert!(edited.len() > marks.len(), "some erasers split");
         let updated = cel.update(&mut raster, edited.clone(), &brushes).unwrap();
         assert!(!updated.full);
@@ -982,7 +1236,14 @@ mod tests {
                 ..Default::default()
             },
         };
-        markedit::apply(&mut marks, &mut change, "c1", Default::default()).unwrap();
+        markedit::apply(
+            &mut marks,
+            &mut change,
+            "c1",
+            Default::default(),
+            klad_core::brushes::library_def,
+        )
+        .unwrap();
         let drawn = render(&marks, &brushes);
         assert!(
             pixel(&drawn, 300, 192)[3] > 0.99,
@@ -993,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blend_across_an_edge_goes_with_the_figure_and_blends_where_it_lands() {
+    fn a_blend_across_an_edge_stays_where_it_was_painted_when_the_figure_moves() {
         let brushes = set();
         let mut marks = attached(
             vec![
@@ -1023,23 +1284,39 @@ mod tests {
                 ..Default::default()
             },
         };
-        markedit::apply(&mut marks, &mut change, "c1", Default::default()).unwrap();
+        markedit::apply(
+            &mut marks,
+            &mut change,
+            "c1",
+            Default::default(),
+            klad_core::brushes::library_def,
+        )
+        .unwrap();
         assert_eq!(
             marks
                 .iter()
                 .filter_map(Mark::as_stroke)
                 .map(|s| (s.id, s.on.clone()))
                 .collect::<Vec<_>>(),
-            vec![(1, vec![]), (2, vec![]), (3, vec![1]), (4, vec![2])]
+            vec![(1, vec![]), (2, vec![]), (3, vec![1])],
+            "no copy: the blend lets go of the figure that moved"
         );
         let with = render(&marks, &brushes);
-        let without = render(&marks[..3], &brushes);
-        let most = (555..610)
-            .map(|x| (pixel(&with, x, 250)[2] - pixel(&without, x, 250)[2]).abs())
-            .fold(0.0f32, f32::max);
+        let without = render(&marks[..2], &brushes);
+        let change = |from: usize, to: usize| {
+            (from..to)
+                .map(|x| (pixel(&with, x, 250)[2] - pixel(&without, x, 250)[2]).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert_eq!(
+            marks[2].as_stroke().unwrap().samples[0].pos(),
+            (280.0, 220.0),
+            "it stays where it was painted"
+        );
         assert!(
-            most > 0.02,
-            "the figure's copy of the blend softens its new edge: {most}"
+            change(555, 610) < 1e-4,
+            "and leaves the figure's new edge alone: {}",
+            change(555, 610)
         );
     }
 
@@ -1075,7 +1352,14 @@ mod tests {
                     ..Default::default()
                 },
             };
-            markedit::apply(&mut marks, &mut change, "c1", Default::default()).unwrap();
+            markedit::apply(
+                &mut marks,
+                &mut change,
+                "c1",
+                Default::default(),
+                klad_core::brushes::library_def,
+            )
+            .unwrap();
             pixel(&render(&marks, &brushes), 400, 215)[3]
         };
         assert_eq!(build(false), 1.0);

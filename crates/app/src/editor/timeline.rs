@@ -29,6 +29,7 @@ const SETTLE: Duration = Duration::from_millis(150);
 const FLIP_PX: f32 = 22.0;
 const AHEAD: u32 = 4;
 const PEN_WAIT: Duration = Duration::from_millis(60);
+const REDRAW_POLL: Duration = Duration::from_millis(100);
 pub(super) const OPEN_WAIT: Duration = Duration::from_millis(400);
 pub(super) const FILL: usize = 64;
 
@@ -473,7 +474,32 @@ impl Editor {
             }
             self.timeline.on_screen = Some(self.scene.frame);
         }
-        Ok(true)
+        self.tend_redraws(PEN_WAIT)?;
+        Ok(!self.scene.redrawing())
+    }
+
+    pub(super) fn tend_redraws(&mut self, wait: Duration) -> Result<()> {
+        if !self.scene.redrawing() {
+            return Ok(());
+        }
+        let landed = self.scene.tend_redraws(wait)?;
+        self.dirty.extend(landed);
+        if self.scene.redrawing() {
+            self.ctx.request_repaint_after(REDRAW_POLL);
+        }
+        Ok(())
+    }
+
+    pub(super) fn redrawing_note(&self) -> Option<String> {
+        self.scene.redraws().first().map(|(layer, _)| {
+            let name = self
+                .scene
+                .bundle
+                .doc
+                .layer(layer)
+                .map_or("the layer", |l| l.name.as_str());
+            format!("{name} is still redrawing")
+        })
     }
 
     fn shown(&mut self, frame: u32, cached: bool) {
@@ -517,6 +543,7 @@ impl Editor {
 
     pub(super) fn tend_frames(&mut self) -> Result<Option<u64>> {
         self.tend_canvas(Duration::ZERO)?;
+        self.tend_redraws(Duration::ZERO)?;
         let now = Instant::now();
         let rev = self.scene.bundle.doc.rev;
         if rev != self.timeline.cache_rev {

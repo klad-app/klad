@@ -186,7 +186,13 @@ impl Run {
     }
 
     fn calm(&mut self) -> (f64, f64) {
-        self.settle(|ed| ed.canvas_current() && ed.dirty.is_empty() && ed.drag.is_none() && ed.preview.is_none())
+        self.settle(|ed| {
+            ed.canvas_current()
+                && ed.dirty.is_empty()
+                && ed.drag.is_none()
+                && ed.preview.is_none()
+                && !ed.scene.redrawing()
+        })
     }
 
     fn screen(&self, (x, y): (f32, f32)) -> Pos2 {
@@ -356,6 +362,48 @@ fn drag_time() {
             run.h.state_mut().invoke(Cmd::Undo).unwrap();
             run.h.state_mut().picked = None;
             run.calm();
+        }
+    }
+    let under = std::env::var("KLAD_DRAG_LAYER")
+        .ok()
+        .and_then(|name| doc.find_layer(&name).ok().cloned());
+    if let Some(layer) = under
+        && let Some(cel) = layer.cels().first().map(|c| c.id.clone())
+    {
+        let path = run.layer_path(&layer.id);
+        run.h.state_mut().activate(path).unwrap();
+        run.calm();
+        run.h.state_mut().tool = Tool::Strokes;
+        let marks = run.h.state().scene.marks_of(&cel).to_vec();
+        if let Some(mark) = marks.iter().find(|m| m.as_stroke().is_some()) {
+            let [x0, y0, x1, y1] = mark.bounds().unwrap();
+            [
+                (None, "on the window's thread"),
+                (Some(crate::composite::REDRAW_WAIT), "in the background"),
+            ]
+            .into_iter()
+            .for_each(|(wait, how)| {
+                run.h.state_mut().scene.redraw_wait = wait;
+                run.h.state_mut().picked = Some(Picked::whole(cel.clone(), vec![mark.id()]));
+                run.calm();
+                run.drag(
+                    &format!(
+                        "first stroke under the rest of {} ({} marks), redrawn {how}",
+                        layer.name,
+                        marks.len()
+                    ),
+                    ((x0 + x1) / 2.0, (y0 + y1) / 2.0),
+                    (60.0, 40.0),
+                );
+                let undo = Instant::now();
+                run.h.state_mut().invoke(Cmd::Undo).unwrap();
+                let pressed = ms(undo);
+                let (after, worst) = run.calm();
+                println!(
+                    "  undo: {pressed:.0} ms in the frame, settled {after:.0} ms later (slowest frame {worst:.1} ms)"
+                );
+                run.h.state_mut().picked = None;
+            });
         }
     }
     let other = doc

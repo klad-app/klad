@@ -1,24 +1,88 @@
 use crate::brush::{BrushSet, StrokeBlend};
-use crate::engine::{commit, draw_stroke_on, land_stroke};
+use crate::engine::{arc_length, commit, draw_stroke_on, land_stroke};
 use crate::fill::{fill_tiles, paint_fill_where};
-use crate::scope::Scope;
+use crate::scope::{Scope, Shares};
+use crate::snaps::{self, Chunks, Decoded, Slot};
 use crate::tiles::{Raster, StrokeBuffer, TILE, TILE_PX, Tile};
 use anyhow::Result;
 use half::f16;
+use klad_core::brushes::{BrushDef, PaintDef};
+use klad_core::rng::{FNV_OFFSET, fnv};
 use klad_core::stroke::{Mark, Sample, Stroke, fingerprint};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const EVERY: usize = 128;
 const TILED_FROM: usize = 32;
 const RETILE_FROM: usize = 512;
 pub const BUDGET: usize = 128 << 20;
+pub const SHARE_BUDGET: usize = 64 << 20;
+pub(crate) const WORK: f32 = 40.0;
+const KEEP: usize = 6;
+const FILL_COST: f32 = 20.0;
+
+#[cfg(not(test))]
+fn work_every() -> f32 {
+    WORK
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WORK_EVERY: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::INFINITY) };
+}
+
+#[cfg(test)]
+fn work_every() -> f32 {
+    WORK_EVERY.with(std::cell::Cell::get)
+}
+
+pub fn cost(mark: &Mark, def: Option<&BrushDef>) -> f32 {
+    match mark {
+        Mark::Fill(_) => FILL_COST,
+        Mark::Stroke(stroke) => stroke_cost(stroke, def),
+    }
+}
+
+fn stroke_cost(stroke: &Stroke, def: Option<&BrushDef>) -> f32 {
+    let Some(def) = def else {
+        return 0.0;
+    };
+    let dabs = arc_length(&stroke.samples) / (stroke.size * def.spacing).max(0.5) + 1.0;
+    let weight = match def.paint {
+        Some(PaintDef::Smudge { .. }) => 35.0,
+        Some(PaintDef::Blend { .. }) => 80.0,
+        Some(PaintDef::Wet { .. }) => 12.0,
+        None => 8.0,
+    };
+    dabs * (stroke.size + 2.0).powi(2) * 1e-6 * weight
+}
+
+fn cost_in(mark: &Mark, brushes: &BrushSet) -> f32 {
+    match mark {
+        Mark::Stroke(stroke) => cost(mark, brushes.def(&stroke.brush)),
+        Mark::Fill(_) => cost(mark, None),
+    }
+}
 
 #[derive(Clone)]
-struct Checkpoint {
-    at: usize,
-    tiles: Vec<Tile>,
+pub(crate) struct Checkpoint {
+    pub(crate) at: usize,
+    pub(crate) tiles: Vec<Slot>,
+    pub(crate) shares: Shares,
+}
+
+type Read = Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
+struct Stored {
+    read: Read,
+    kept: OnceLock<Option<Decoded>>,
+}
+
+fn keys_hash(keys: &[(u32, u64)]) -> u64 {
+    keys.iter().fold(FNV_OFFSET, |h, (id, f)| {
+        fnv(fnv(h, &id.to_le_bytes()), &f.to_le_bytes())
+    })
 }
 
 #[derive(Clone)]
@@ -29,6 +93,9 @@ pub struct CelReplay {
     keys: Vec<(u32, u64)>,
     footprints: Vec<Vec<u32>>,
     checkpoints: Vec<Checkpoint>,
+    work: f32,
+    stored: Option<Arc<Stored>>,
+    chunks: Option<Arc<Chunks>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,6 +190,7 @@ fn tiled(width: u32, height: u32, marks: &[Mark], brushes: &BrushSet, only: Opti
         .map(|(t, job)| {
             let mut own = Raster::new(width, height);
             let mut buffer = StrokeBuffer::new(width, height);
+            buffer.split = false;
             let mut only = vec![false; tiles];
             only[t] = true;
             buffer.set_mask(Some(only));
@@ -202,8 +270,57 @@ impl CelReplay {
             checkpoints: vec![Checkpoint {
                 at: 0,
                 tiles: vec![(None, None); tiles.cols * tiles.rows],
+                shares: Shares::default(),
             }],
+            work: 0.0,
+            stored: None,
+            chunks: None,
         }
+    }
+
+    pub fn with_stored(mut self, read: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static) -> Self {
+        self.stored = Some(Arc::new(Stored {
+            read: Box::new(read),
+            kept: OnceLock::new(),
+        }));
+        self
+    }
+
+    pub fn encode_snapshots(&self) -> Option<Vec<u8>> {
+        let kept: Vec<&Checkpoint> = self.checkpoints.iter().skip(1).collect();
+        if kept.is_empty() {
+            return None;
+        }
+        snaps::encode(
+            (self.keys.len(), keys_hash(&self.keys), self.work),
+            self.checkpoints[0].tiles.len(),
+            &kept,
+            self.chunks.as_deref(),
+        )
+    }
+
+    fn pull(&mut self) {
+        let Some(stored) = self.stored.take() else {
+            return;
+        };
+        let tiles = self.checkpoints[0].tiles.len();
+        let kept = stored.kept.get_or_init(|| {
+            (stored.read)().and_then(|bytes| snaps::decode(bytes, tiles, (self.width as usize).div_ceil(TILE)))
+        });
+        let Some(kept) = kept
+            .as_ref()
+            .filter(|k| k.len <= self.keys.len() && keys_hash(&self.keys[..k.len]) == k.hash)
+        else {
+            return;
+        };
+        let later: Vec<Checkpoint> = self.checkpoints.drain(1..).filter(|c| c.at > kept.len).collect();
+        if later.is_empty() {
+            self.work += kept.work;
+        }
+        self.chunks = Some(kept.chunks.clone());
+        self.checkpoints.extend(kept.checkpoints.iter().cloned());
+        self.checkpoints.extend(later);
+        self.thin();
     }
 
     pub fn replay(width: u32, height: u32, marks: Vec<Mark>, brushes: &BrushSet) -> Result<(Self, Raster, usize)> {
@@ -212,8 +329,10 @@ impl CelReplay {
         let mut buffer = StrokeBuffer::new(width, height);
         let mut scope = Scope::plan(width, height, &marks, brushes);
         let dabs = marks.into_iter().enumerate().try_fold(0usize, |dabs, (at, mark)| {
+            let cost = cost_in(&mark, brushes);
+            cel.ahead(&raster, cost, Some(&scope));
             let (footprint, more) = painted(&mut raster, &mut buffer, brushes, &mark, &mut scope, at)?;
-            cel.record(&raster, mark, &footprint);
+            cel.record(&raster, mark, &footprint, cost, Some(&scope));
             Ok::<_, anyhow::Error>(dabs + more)
         })?;
         Ok((cel, raster, dabs))
@@ -274,54 +393,122 @@ impl CelReplay {
         self.checkpoints.iter().map(|c| c.at).collect()
     }
 
-    fn record(&mut self, raster: &Raster, mark: Mark, footprint: &[usize]) {
+    fn record(&mut self, raster: &Raster, mark: Mark, footprint: &[usize], cost: f32, scope: Option<&Scope>) {
         self.keys.push((mark.id(), fingerprint(&mark)));
         self.footprints.push(footprint.iter().map(|&t| t as u32).collect());
         self.marks.push(mark);
-        self.maybe_checkpoint(raster);
+        self.work += cost;
+        self.maybe_checkpoint(raster, scope);
     }
 
-    fn maybe_checkpoint(&mut self, raster: &Raster) {
+    fn ahead(&mut self, raster: &Raster, cost: f32, scope: Option<&Scope>) {
+        if cost >= work_every() {
+            self.snapshot(raster, scope);
+        }
+    }
+
+    fn maybe_checkpoint(&mut self, raster: &Raster, scope: Option<&Scope>) {
         let Some(last) = self.checkpoints.last() else {
             return;
         };
-        if self.keys.len() < last.at + EVERY {
+        if self.keys.len() >= last.at + EVERY || self.work >= work_every() {
+            self.snapshot(raster, scope);
+        }
+    }
+
+    fn snapshot(&mut self, raster: &Raster, scope: Option<&Scope>) {
+        let Some(last) = self.checkpoints.last() else {
+            return;
+        };
+        if last.at >= self.keys.len() {
             return;
         }
         let changed: BTreeSet<u32> = self.footprints[last.at..].iter().flatten().copied().collect();
         let mut tiles = last.tiles.clone();
         changed
             .iter()
-            .for_each(|&t| tiles[t as usize] = raster.tile(t as usize));
+            .for_each(|&t| tiles[t as usize] = snaps::slot(raster.tile(t as usize)));
         self.checkpoints.push(Checkpoint {
             at: self.keys.len(),
             tiles,
+            shares: scope.map(|s| s.saved(self.keys.len())).unwrap_or_default(),
         });
-        while self.checkpoint_bytes() > BUDGET && self.checkpoints.len() > 2 {
+        self.work = 0.0;
+        self.thin();
+    }
+
+    fn thin(&mut self) {
+        while self.tile_bytes() > BUDGET && self.checkpoints.len() > KEEP + 1 {
+            let older = self.checkpoints.len() - KEEP;
+            let before = self.checkpoints.len();
             let mut n = 0;
             self.checkpoints.retain(|_| {
                 n += 1;
-                n == 1 || n % 2 == 0
+                n == 1 || n > older || n % 2 == 0
             });
+            if self.checkpoints.len() == before {
+                break;
+            }
         }
+        while self.tile_bytes() > BUDGET && self.checkpoints.len() > 2 {
+            self.checkpoints.remove(1);
+        }
+        while self.share_bytes() > SHARE_BUDGET {
+            let holding: Vec<usize> = (0..self.checkpoints.len())
+                .filter(|&i| !self.checkpoints[i].shares.is_empty())
+                .collect();
+            let dropped: Vec<usize> = match holding.len() {
+                0 => break,
+                1 => holding,
+                _ => holding.into_iter().skip(1).step_by(2).collect(),
+            };
+            dropped
+                .into_iter()
+                .for_each(|i| self.checkpoints[i].shares = Shares::default());
+        }
+    }
+
+    fn settle(&mut self, brushes: &BrushSet) {
+        let last = self.checkpoints.last().map_or(0, |c| c.at);
+        self.work = self
+            .marks
+            .get(last..)
+            .map_or(0.0, |rest| rest.iter().map(|m| cost_in(m, brushes)).sum());
     }
 
     pub fn drop_checkpoints(&mut self) {
         self.checkpoints.truncate(1);
+        self.work = 0.0;
+        self.stored = None;
+        self.chunks = None;
     }
 
     pub fn checkpoint_bytes(&self) -> usize {
-        let unique: BTreeSet<(usize, usize)> = self
+        self.tile_bytes() + self.share_bytes()
+    }
+
+    pub fn tile_bytes(&self) -> usize {
+        let unique: BTreeSet<((usize, usize), usize)> = self
             .checkpoints
             .iter()
             .flat_map(|c| c.tiles.iter())
             .flat_map(|(colour, height)| {
-                let colour = colour.as_ref().map(|t| (Arc::as_ptr(t) as *const f16 as usize, 4));
-                let height = height.as_ref().map(|t| (Arc::as_ptr(t) as *const f16 as usize, 1));
+                let colour = colour.as_ref().map(|p| (p.key(), 4));
+                let height = height.as_ref().map(|p| (p.key(), 1));
                 colour.into_iter().chain(height)
             })
             .collect();
         unique.iter().map(|(_, c)| c).sum::<usize>() * TILE_PX * std::mem::size_of::<f16>()
+    }
+
+    pub fn share_bytes(&self) -> usize {
+        let unique: BTreeMap<(usize, usize), usize> = self
+            .checkpoints
+            .iter()
+            .flat_map(|c| c.shares.iter())
+            .flat_map(|h| h.parts().iter().flat_map(|p| p.sizes()))
+            .collect();
+        unique.values().sum::<usize>() * std::mem::size_of::<f16>()
     }
 
     pub fn commit_stroke(
@@ -330,16 +517,21 @@ impl CelReplay {
         stroke: Stroke,
         buffer: &mut StrokeBuffer,
         blend: StrokeBlend,
+        def: Option<&BrushDef>,
     ) -> Vec<usize> {
+        let cost = stroke_cost(&stroke, def);
+        self.ahead(raster, cost, None);
         let touched = commit(raster, buffer, stroke.color(), stroke.opacity, blend);
-        self.record(raster, Mark::Stroke(stroke), &touched);
+        self.record(raster, Mark::Stroke(stroke), &touched, cost, None);
         touched
     }
 
     pub fn paint(&mut self, raster: &mut Raster, mark: Mark, brushes: &BrushSet) -> Result<Vec<usize>> {
         let mut buffer = StrokeBuffer::new(self.width, self.height);
+        let cost = cost_in(&mark, brushes);
+        self.ahead(raster, cost, None);
         let (footprint, _) = painted(raster, &mut buffer, brushes, &mark, &mut Scope::default(), 0)?;
-        self.record(raster, mark, &footprint);
+        self.record(raster, mark, &footprint, cost, None);
         Ok(footprint)
     }
 
@@ -364,6 +556,78 @@ impl CelReplay {
         })
     }
 
+    fn redraw_from(
+        &mut self,
+        raster: &mut Raster,
+        next: Vec<Mark>,
+        base: usize,
+        brushes: &BrushSet,
+    ) -> Result<Updated> {
+        let before: BTreeSet<usize> = raster.occupied().map(|(i, _)| i).collect();
+        let start = self.checkpoints[base].at;
+        let origin = self.checkpoints[base].tiles.clone();
+        origin
+            .iter()
+            .enumerate()
+            .for_each(|(t, slot)| put(raster, t, &snaps::tile(slot)));
+        self.checkpoints.truncate(base + 1);
+        self.keys.truncate(start);
+        self.footprints.truncate(start);
+        self.marks = next[..start].to_vec();
+        self.work = 0.0;
+        let replayed = next.len() - start;
+        let mut buffer = StrokeBuffer::new(self.width, self.height);
+        let mut scope = Scope::plan(self.width, self.height, &next, brushes);
+        let place: BTreeMap<u32, usize> = next.iter().enumerate().map(|(i, m)| (m.id(), i)).collect();
+        scope.restore(start, &self.checkpoints[base].shares, &|id| {
+            place.get(&id).is_some_and(|&i| i < start)
+        });
+        next.into_iter().enumerate().skip(start).try_for_each(|(at, mark)| {
+            let cost = cost_in(&mark, brushes);
+            self.ahead(raster, cost, Some(&scope));
+            let (footprint, _) = painted(raster, &mut buffer, brushes, &mark, &mut scope, at)?;
+            self.record(raster, mark, &footprint, cost, Some(&scope));
+            Ok::<_, anyhow::Error>(())
+        })?;
+        let tiles = before
+            .into_iter()
+            .chain(raster.occupied().map(|(i, _)| i))
+            .collect::<BTreeSet<_>>();
+        Ok(Updated {
+            tiles: tiles.into_iter().collect(),
+            replayed,
+            full: start == 0,
+            tiled: false,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn widen(
+        &self,
+        scope: &Scope,
+        start: usize,
+        base: usize,
+        dirty: &[bool],
+        cols: usize,
+        place: &BTreeMap<u32, usize>,
+    ) -> usize {
+        let holds =
+            |p: usize, c: &Checkpoint| scope.holds(p, &c.shares, &|id| place.get(&id).is_some_and(|&i| i < c.at));
+        scope
+            .crossing(start, dirty, cols)
+            .into_iter()
+            .filter(|&p| !holds(p, &self.checkpoints[base]))
+            .map(|p| {
+                self.checkpoints[..base]
+                    .iter()
+                    .rev()
+                    .find(|c| c.at > scope.first(p) && holds(p, c))
+                    .map_or(scope.first(p), |c| c.at)
+            })
+            .min()
+            .unwrap_or(start)
+    }
+
     fn close_over_readers(
         &self,
         next: &[Mark],
@@ -378,9 +642,14 @@ impl CelReplay {
             .enumerate()
             .skip(start)
             .filter(|(_, m)| reads_any(std::slice::from_ref(*m), brushes))
-            .map(|(i, m)| match kept[i] {
-                Some(j) => self.footprints[j].iter().map(|&t| t as usize).collect(),
-                None => guess(raster, brushes, m),
+            .map(|(i, m)| {
+                let mut tiles = guess(raster, brushes, m);
+                if let Some(j) = kept[i] {
+                    tiles.extend(self.footprints[j].iter().map(|&t| t as usize));
+                    tiles.sort_unstable();
+                    tiles.dedup();
+                }
+                tiles
             })
             .collect();
         loop {
@@ -475,7 +744,8 @@ impl CelReplay {
         self.keys = next.iter().map(|m| (m.id(), fingerprint(m))).collect();
         self.marks = next.to_vec();
         self.checkpoints.retain(|c| c.at <= start);
-        self.maybe_checkpoint(raster);
+        self.settle(brushes);
+        self.maybe_checkpoint(raster, None);
         Ok(Some(Updated {
             tiles: changed,
             replayed: reach.iter().filter(|r| !r.is_empty()).count(),
@@ -485,6 +755,7 @@ impl CelReplay {
     }
 
     pub fn update(&mut self, raster: &mut Raster, next: Vec<Mark>, brushes: &BrushSet) -> Result<Updated> {
+        self.pull();
         let keys: Vec<(u32, u64)> = next.iter().map(|m| (m.id(), fingerprint(m))).collect();
         let old: BTreeMap<(u32, u64), usize> = self.keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
         let kept: Vec<Option<usize>> = keys.iter().map(|k| old.get(k).copied()).collect();
@@ -540,13 +811,15 @@ impl CelReplay {
                 .filter(|(i, _)| kept[*i].is_none() && !known.contains_key(i))
                 .for_each(|(_, m)| guess(raster, brushes, m).into_iter().for_each(|t| dirty[t] = true));
         }
+        let reads_from = |start: usize| reads_any(&next[start..], brushes);
+        let place: BTreeMap<u32, usize> = next.iter().enumerate().map(|(i, m)| (m.id(), i)).collect();
         loop {
-            if reads {
+            if reads_from(start) {
                 self.close_over_readers(&next, &kept, raster, start, &mut dirty, brushes);
             }
             let need = match scope.is_empty() {
                 true => start,
-                false => scope.widen(start, &dirty, raster.cols),
+                false => self.widen(&scope, start, base, &dirty, raster.cols, &place),
             };
             if need >= start {
                 break;
@@ -554,16 +827,30 @@ impl CelReplay {
             base = self.checkpoints.iter().rposition(|c| c.at <= need).unwrap_or(0);
             start = self.checkpoints[base].at;
         }
-        if reads && dirty.iter().all(|d| *d) {
-            return self.rebuild(raster, next, brushes, false);
+        let held: Vec<usize> = raster.occupied().map(|(i, _)| i).collect();
+        let most = held.iter().filter(|&&t| dirty[t]).count() * 2 >= held.len();
+        if reads_from(start) && (most || dirty.iter().all(|d| *d)) {
+            let all = vec![true; tiles];
+            while !scope.is_empty() {
+                let need = self.widen(&scope, start, base, &all, raster.cols, &place);
+                if need >= start {
+                    break;
+                }
+                base = self.checkpoints.iter().rposition(|c| c.at <= need).unwrap_or(0);
+                start = self.checkpoints[base].at;
+            }
+            return self.redraw_from(raster, next, base, brushes);
         }
         if let Some(done) = self.retile(raster, &next, &kept, &dirty, start, brushes)? {
             return Ok(done);
         }
         let origin = self.checkpoints[base].tiles.clone();
+        scope.restore(start, &self.checkpoints[base].shares, &|id| {
+            place.get(&id).is_some_and(|&i| i < start)
+        });
         (0..tiles)
             .filter(|&t| dirty[t])
-            .for_each(|t| put(raster, t, &origin[t]));
+            .for_each(|t| put(raster, t, &snaps::tile(&origin[t])));
         let positions: Vec<usize> = kept
             .iter()
             .enumerate()
@@ -575,21 +862,27 @@ impl CelReplay {
             .map(|c| {
                 let before = kept_old[..c.at.min(kept_old.len())].iter().filter(|k| **k).count();
                 let at = if before == 0 { 0 } else { positions[before - 1] + 1 };
-                (at, c.tiles.clone())
+                (at, c.tiles.clone(), c.shares.clone())
             })
             .collect::<Vec<_>>()
             .into_iter()
             .peekable();
         let mut snapshots: Vec<Checkpoint> = Vec::new();
-        let snapshot = |at: usize, old: Vec<Tile>, dirty: &[bool], raster: &Raster, out: &mut Vec<Checkpoint>| {
+        let snapshot = |at: usize,
+                        (old, held): (Vec<Slot>, Shares),
+                        dirty: &[bool],
+                        raster: &Raster,
+                        scope: &Scope,
+                        out: &mut Vec<Checkpoint>| {
             if out.last().is_some_and(|c| c.at == at) {
                 return;
             }
             let mut tiles = old;
             (0..dirty.len())
                 .filter(|&t| dirty[t])
-                .for_each(|t| tiles[t] = raster.tile(t));
-            out.push(Checkpoint { at, tiles });
+                .for_each(|t| tiles[t] = snaps::slot(raster.tile(t)));
+            let shares = scope.merged(at, &held, dirty, &|id| place.get(&id).is_some_and(|&i| i < at));
+            out.push(Checkpoint { at, tiles, shares });
         };
         let mut last_kept = vec![0usize; tiles];
         kept.iter().enumerate().skip(start).for_each(|(i, k)| {
@@ -603,8 +896,8 @@ impl CelReplay {
         buffer.set_mask(Some(dirty.clone()));
         let mut replayed = 0;
         for (i, mark) in next.iter().enumerate().skip(start) {
-            while let Some((_, old)) = later.next_if(|(at, _)| *at == i) {
-                snapshot(i, old, &dirty, raster, &mut snapshots);
+            while let Some((_, old, held)) = later.next_if(|(at, _, _)| *at == i) {
+                snapshot(i, (old, held), &dirty, raster, &scope, &mut snapshots);
             }
             if let Some(j) = kept[i] {
                 let footprint = &self.footprints[j];
@@ -639,7 +932,7 @@ impl CelReplay {
                 let mut only = vec![false; tiles];
                 fresh.iter().for_each(|&t| {
                     only[t] = true;
-                    put(raster, t, &origin[t]);
+                    put(raster, t, &snaps::tile(&origin[t]));
                 });
                 catchup.set_mask(Some(only.clone()));
                 (start..i)
@@ -661,13 +954,16 @@ impl CelReplay {
             footprints.push(footprint.iter().map(|&t| t as u32).collect());
             replayed += 1;
         }
-        later.for_each(|(at, old)| snapshot(at.min(next.len()), old, &dirty, raster, &mut snapshots));
+        later.for_each(|(at, old, held)| {
+            snapshot(at.min(next.len()), (old, held), &dirty, raster, &scope, &mut snapshots)
+        });
         self.checkpoints.truncate(base + 1);
         self.checkpoints.extend(snapshots.into_iter().filter(|c| c.at > start));
         self.marks = next;
         self.keys = keys;
         self.footprints = footprints;
-        self.maybe_checkpoint(raster);
+        self.settle(brushes);
+        self.maybe_checkpoint(raster, None);
         Ok(Updated {
             tiles: (0..tiles).filter(|&t| dirty[t]).collect(),
             replayed,
@@ -761,9 +1057,16 @@ mod tests {
 
     fn edited(marks: &[Mark], changes: Vec<MarkChange>) -> Vec<Mark> {
         let mut out = marks.to_vec();
-        changes
-            .into_iter()
-            .for_each(|mut c| markedit::apply(&mut out, &mut c, "c1", Default::default()).unwrap());
+        changes.into_iter().for_each(|mut c| {
+            markedit::apply(
+                &mut out,
+                &mut c,
+                "c1",
+                Default::default(),
+                klad_core::brushes::library_def,
+            )
+            .unwrap()
+        });
         out
     }
 
@@ -829,6 +1132,122 @@ mod tests {
 
     fn set_color(id: u32, color: &str) -> MarkChange {
         set(id, json!({ "color": color }))
+    }
+
+    fn smudged(seed: u64) -> (BrushSet, Vec<Mark>) {
+        let kit = brushes();
+        let mut synth = Synth::canvas(W as f32, H as f32);
+        synth.brushes = ["ink", "pencil", "eraser", "oil"].map(String::from).to_vec();
+        let mut all = marks(synth.strokes(40, seed));
+        all.extend((0..8u32).map(|k| {
+            let (x, y) = (60.0 + (k * 263 % 760) as f32, 60.0 + (k * 151 % 560) as f32);
+            let brush = ["smudge", "blender", "wet", "smudge"][k as usize % 4];
+            Mark::from(Stroke::new(0, brush, [0.6, 0.3, 0.2, 1.0], 90.0, k).with_points(
+                &[(x, y, 0.8), (x + 120.0, y + 40.0, 1.0), (x + 240.0, y + 10.0, 0.7)],
+                4.0,
+            ))
+        }));
+        all.extend(marks(synth.strokes(6, seed + 1)));
+        all.push(Mark::from(
+            Stroke::new(0, "smudge", [0.6, 0.3, 0.2, 1.0], 110.0, 99)
+                .with_points(&[(300.0, 300.0, 0.8), (520.0, 380.0, 1.0)], 4.0),
+        ));
+        all.iter_mut().enumerate().for_each(|(i, m)| m.set_id(i as u32 + 1));
+        (0..all.len()).for_each(|i| klad_core::attach::attach(&mut all, i, |id| kit.def(id)));
+        (kit, all)
+    }
+
+    #[test]
+    fn costly_marks_get_snapshots_so_undo_redo_and_changing_the_last_ones_redraw_little_to_the_same_pixels() {
+        WORK_EVERY.set(WORK / 8.0);
+        let (kit, all) = smudged(21);
+        let (mut cel, mut raster, _) = CelReplay::replay(W, H, all.clone(), &kit).unwrap();
+        let points = cel.checkpoints();
+        let costly: Vec<usize> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| cost_in(m, &kit) >= work_every())
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            costly.len() >= 6,
+            "the smudges cost more than the threshold: {costly:?}"
+        );
+        assert!(
+            costly.iter().all(|i| points.contains(i)),
+            "a snapshot before every costly mark: {points:?}, costly {costly:?}"
+        );
+        let n = all.len();
+        let fewer = all[..n - 1].to_vec();
+        let undo = cel.update(&mut raster, fewer.clone(), &kit).unwrap();
+        check(&cel, &raster, &fewer);
+        let redo = cel.update(&mut raster, all.clone(), &kit).unwrap();
+        check(&cel, &raster, &all);
+        let last = edited(&all, vec![set(n as u32, json!({"color":"#2050c0"}))]);
+        let changed = cel.update(&mut raster, last.clone(), &kit).unwrap();
+        check(&cel, &raster, &last);
+        let middle = edited(&last, vec![set(44, json!({"color":"#c02050"}))]);
+        cel.update(&mut raster, middle.clone(), &kit).unwrap();
+        check(&cel, &raster, &middle);
+        WORK_EVERY.set(f32::INFINITY);
+        assert_eq!(undo.replayed, 0, "undoing the last smudge restores its snapshot");
+        assert!(redo.replayed <= 1, "redo paints only the smudge: {redo:?}");
+        assert!(
+            changed.replayed <= 1,
+            "a change to the last smudge paints only it: {changed:?}"
+        );
+    }
+
+    #[test]
+    fn a_layer_opened_without_snapshots_gets_them_from_its_first_large_redraw() {
+        WORK_EVERY.set(WORK / 8.0);
+        let kit = brushes();
+        let mut all: Vec<Mark> = (0..12u32)
+            .map(|i| {
+                let (x, y) = (128.0 + 256.0 * (i % 4) as f32, 128.0 + 256.0 * (i / 4) as f32);
+                Mark::from(
+                    Stroke::new(0, "ink", [0.2, 0.2, 0.6, 1.0], 120.0, i)
+                        .with_points(&[(x - 50.0, y, 1.0), (x + 50.0, y + 10.0, 1.0)], 4.0),
+                )
+            })
+            .collect();
+        all.push(Mark::from(
+            Stroke::new(0, "smudge", [0.6, 0.3, 0.2, 1.0], 200.0, 7)
+                .with_points(&[(100.0, 120.0, 0.9), (500.0, 380.0, 1.0), (900.0, 140.0, 0.8)], 4.0),
+        ));
+        all.iter_mut().enumerate().for_each(|(i, m)| m.set_id(i as u32 + 1));
+        let (fresh, start, _) = CelReplay::replay(W, H, all.clone(), &kit).unwrap();
+        let mut cel = CelReplay::from_cache(W, H, fresh.keys().to_vec(), fresh.footprints().to_vec())
+            .with_marks(all.clone())
+            .unwrap();
+        let mut raster = start;
+        assert_eq!(cel.checkpoints(), [0]);
+        let held = raster.occupied().count();
+        let smudged = fresh.footprints().last().unwrap().len();
+        assert!(
+            smudged * 2 >= held && smudged < held,
+            "the smudge covers most but not all: {smudged} of {held}"
+        );
+        let recoloured = edited(&all, vec![set(1, json!({"color":"#40a040"}))]);
+        let first = cel.update(&mut raster, recoloured.clone(), &kit).unwrap();
+        check(&cel, &raster, &recoloured);
+        let last = edited(&recoloured, vec![set(13, json!({"color":"#a04040"}))]);
+        let second = cel.update(&mut raster, last.clone(), &kit).unwrap();
+        check(&cel, &raster, &last);
+        WORK_EVERY.set(f32::INFINITY);
+        assert_eq!(
+            first.replayed, 13,
+            "the first edit redraws the layer from the blank snapshot: {first:?}"
+        );
+        assert!(
+            cel.checkpoints().contains(&12),
+            "and leaves one before the smudge: {:?}",
+            cel.checkpoints()
+        );
+        assert!(
+            second.replayed <= 1,
+            "so a change to the smudge paints only it: {second:?}"
+        );
     }
 
     #[test]
@@ -909,6 +1328,224 @@ mod tests {
         assert!(
             !done.full && done.tiles.len() < tiles / 2,
             "a new smudge redraws only what it reaches: {done:?}"
+        );
+    }
+
+    fn erased_layer() -> (u32, u32, BrushSet, Vec<Mark>, Vec<usize>) {
+        let (w, h) = (1024u32, 768u32);
+        let kit = brushes();
+        let mut synth = Synth::canvas(w as f32, h as f32);
+        synth.brushes = ["ink", "oil", "pencil", "ink", "chalk"].map(String::from).to_vec();
+        let mut all = marks(synth.strokes(560, 21));
+        all.extend((0..6u32).map(|k| {
+            let (x, y) = (90.0 + (k * 263 % 800) as f32, 90.0 + (k * 151 % 560) as f32);
+            let brush = ["smudge", "blender", "wet"][k as usize % 3];
+            Mark::from(
+                Stroke::new(0, brush, [0.6, 0.3, 0.2, 1.0], 30.0, k)
+                    .with_points(&[(x, y, 0.8), (x + 40.0, y + 10.0, 1.0), (x + 80.0, y, 0.7)], 4.0),
+            )
+        }));
+        if let Some(Mark::Stroke(s)) = all.get_mut(300) {
+            s.lock = true;
+        }
+        all.extend((0..5u32).map(|k| {
+            let (x, y) = (120.0 + k as f32 * 170.0, 140.0 + (k * 97 % 420) as f32);
+            Mark::from(
+                Stroke::new(0, "eraser", [0.0, 0.0, 0.0, 1.0], 26.0, 40 + k).with_points(
+                    &[(x, y, 1.0), (x + 60.0, y + 90.0, 1.0), (x + 20.0, y + 180.0, 0.9)],
+                    4.0,
+                ),
+            )
+        }));
+        all.iter_mut().enumerate().for_each(|(i, m)| m.set_id(i as u32 + 1));
+        let erasers: Vec<usize> = (all.len() - 5..all.len()).collect();
+        erasers
+            .iter()
+            .for_each(|&i| klad_core::attach::attach(&mut all, i, |id| kit.def(id)));
+        (w, h, kit, all, erasers)
+    }
+
+    fn beside_an_eraser(all: &[Mark], erasers: &[usize], cel: &CelReplay) -> u32 {
+        let erased: BTreeSet<u32> = erasers
+            .iter()
+            .filter_map(|&i| all[i].as_stroke())
+            .flat_map(|s| s.on.iter().copied())
+            .collect();
+        let eraser_tiles: BTreeSet<u32> = erasers.iter().flat_map(|&i| cel.footprints()[i].clone()).collect();
+        (480..560)
+            .rev()
+            .find(|&i| !erased.contains(&all[i].id()) && cel.footprints()[i].iter().any(|t| eraser_tiles.contains(t)))
+            .map(|i| all[i].id())
+            .expect("a late stroke beside an eraser that it does not erase")
+    }
+
+    fn shifted(ids: Vec<u32>, x: f32, y: f32) -> MarkChange {
+        MarkChange::Transform {
+            ids,
+            transform: MarkTransform {
+                x,
+                y,
+                ..MarkTransform::default()
+            },
+        }
+    }
+
+    #[test]
+    fn eraser_state_kept_with_the_snapshots_lets_an_edit_after_reopening_restart_near_itself() {
+        let (w, h, kit, all, erasers) = erased_layer();
+        let (fresh, raster, _) = CelReplay::replay(w, h, all.clone(), &kit).unwrap();
+        let near = beside_an_eraser(&all, &erasers, &fresh);
+        let bytes = fresh.encode_snapshots().expect("snapshots to keep");
+        assert_eq!(&bytes[..4], snaps::MAGIC);
+        let reopened = |bytes: Vec<u8>| {
+            CelReplay::from_cache(w, h, fresh.keys().to_vec(), fresh.footprints().to_vec())
+                .with_marks(all.clone())
+                .unwrap()
+                .with_stored(move || Some(bytes.clone()))
+        };
+        let moved = edited(&all, vec![shifted(vec![near], 6.0, -3.0)]);
+        let expected = replay(w, h, &moved, &kit).unwrap().raster.hash();
+        let mut cel = reopened(bytes.clone());
+        let mut drawn = raster.clone();
+        let done = cel.update(&mut drawn, moved.clone(), &kit).unwrap();
+        assert_eq!(drawn.hash(), expected);
+        assert!(
+            done.replayed < 40,
+            "after reopening it restarts near the stroke: {done:?}"
+        );
+        let mut older = bytes;
+        older[..4].copy_from_slice(b"KSN2");
+        let mut cel = reopened(older);
+        let mut drawn = raster.clone();
+        cel.update(&mut drawn, moved, &kit).unwrap();
+        assert_eq!(
+            drawn.hash(),
+            expected,
+            "a snapshot file of another version is left alone"
+        );
+    }
+
+    #[test]
+    fn kept_snapshots_load_only_what_an_edit_reads_and_go_back_unchanged() {
+        let (w, h, kit, all, erasers) = erased_layer();
+        let (fresh, raster, _) = CelReplay::replay(w, h, all.clone(), &kit).unwrap();
+        let bytes = fresh.encode_snapshots().expect("snapshots to keep");
+        let reopened = |bytes: Vec<u8>, marks: &[Mark], keys: &CelReplay| {
+            CelReplay::from_cache(w, h, keys.keys().to_vec(), keys.footprints().to_vec())
+                .with_marks(marks.to_vec())
+                .unwrap()
+                .with_stored(move || Some(bytes.clone()))
+        };
+        let mut same = reopened(bytes.clone(), &all, &fresh);
+        let mut drawn = raster.clone();
+        same.update(&mut drawn, all.clone(), &kit).unwrap();
+        assert_eq!(
+            same.encode_snapshots().as_ref(),
+            Some(&bytes),
+            "unchanged snapshots are written back as they were"
+        );
+        let near = beside_an_eraser(&all, &erasers, &fresh);
+        let moved = edited(&all, vec![shifted(vec![near], 6.0, -3.0)]);
+        let mut cel = reopened(bytes.clone(), &all, &fresh);
+        let mut drawn = raster.clone();
+        cel.update(&mut drawn, moved.clone(), &kit).unwrap();
+        assert_eq!(drawn.hash(), replay(w, h, &moved, &kit).unwrap().raster.hash());
+        let (loaded, chunks) = cel.chunks.as_ref().unwrap().loaded();
+        assert!(
+            loaded * 4 < chunks,
+            "an edit near the end reads only some of the file: {loaded} of {chunks}"
+        );
+        let after = cel.encode_snapshots().expect("snapshots to keep");
+        let again = edited(&moved, vec![shifted(vec![near], -4.0, 2.0)]);
+        let mut next = reopened(after, &moved, &cel);
+        next.update(&mut drawn, again.clone(), &kit).unwrap();
+        assert_eq!(
+            drawn.hash(),
+            replay(w, h, &again, &kit).unwrap().raster.hash(),
+            "snapshots written back after an edit redraw the next one to the same pixels"
+        );
+    }
+
+    #[test]
+    fn edits_under_erasers_attached_to_early_strokes_restart_near_themselves_to_the_same_pixels() {
+        let (w, h, kit, all, erasers) = erased_layer();
+        let first_targets: Vec<u32> = erasers
+            .iter()
+            .filter_map(|&i| all[i].as_stroke().and_then(|s| s.on.iter().min().copied()))
+            .collect();
+        assert!(
+            first_targets.len() >= 4 && first_targets.iter().all(|&id| id < 200),
+            "the erasers reach back to early strokes: {first_targets:?}"
+        );
+        let (mut cel, mut raster, _) = CelReplay::replay(w, h, all.clone(), &kit).unwrap();
+        assert!(cel.checkpoints().len() >= 4, "{:?}", cel.checkpoints());
+        let same = |cel: &CelReplay, raster: &Raster, expected: &[Mark]| {
+            let full = replay(w, h, expected, &kit).unwrap().raster;
+            assert_eq!(
+                raster.hash(),
+                full.hash(),
+                "the same pixels and paint height as one replay"
+            );
+            let fresh = CelReplay::replay(w, h, expected.to_vec(), &kit).unwrap().0;
+            assert_eq!(cel.footprints(), fresh.footprints());
+            assert_eq!(cel.keys(), fresh.keys());
+        };
+        let late_target = erasers
+            .iter()
+            .filter_map(|&i| all[i].as_stroke())
+            .flat_map(|s| s.on.iter().copied())
+            .filter(|&id| (id as usize) < 560 && (id as usize) > 520)
+            .max()
+            .expect("an eraser erases a late stroke too");
+        let shift = |ids: Vec<u32>, x: f32, y: f32| MarkChange::Transform {
+            ids,
+            transform: MarkTransform {
+                x,
+                y,
+                ..MarkTransform::default()
+            },
+        };
+        let near = beside_an_eraser(&all, &erasers, &cel);
+        let mut current = edited(&all, vec![shift(vec![near], 6.0, -3.0)]);
+        let done = cel.update(&mut raster, current.clone(), &kit).unwrap();
+        same(&cel, &raster, &current);
+        assert!(
+            done.replayed < 40,
+            "a late stroke beside the erasers restarts near itself, not at their first targets: {done:?}"
+        );
+        current = edited(&current, vec![shift(vec![late_target], 9.0, -4.0)]);
+        cel.update(&mut raster, current.clone(), &kit).unwrap();
+        same(&cel, &raster, &current);
+        let eraser_id = all[erasers[1]].id();
+        let steps: Vec<MarkChange> = vec![
+            shift(vec![late_target], -9.0, 4.0),
+            set_color(late_target - 1, "#c83030"),
+            shift(vec![first_targets[0]], 12.0, 6.0),
+            MarkChange::Remove { id: 540 },
+            shift(vec![eraser_id], 20.0, 0.0),
+            set(301, json!({"size": 30.0})),
+            set_color(late_target, "#3060c0"),
+            shift(vec![555, 556], -14.0, 9.0),
+        ];
+        let restarts: Vec<usize> = steps
+            .into_iter()
+            .map(|change| {
+                current = edited(&current, vec![change]);
+                let done = cel.update(&mut raster, current.clone(), &kit).unwrap();
+                same(&cel, &raster, &current);
+                done.replayed
+            })
+            .collect();
+        let next = current.iter().map(Mark::id).max().unwrap() + 1;
+        current.push(Mark::from(
+            Stroke::new(next, "ink", [0.1, 0.5, 0.2, 1.0], 12.0, 7)
+                .with_points(&[(300.0, 300.0, 1.0), (420.0, 360.0, 1.0)], 4.0),
+        ));
+        cel.update(&mut raster, current.clone(), &kit).unwrap();
+        same(&cel, &raster, &current);
+        assert!(
+            restarts.iter().filter(|&&r| r < 200).count() >= 4,
+            "most edits restart near themselves: {restarts:?}"
         );
     }
 
