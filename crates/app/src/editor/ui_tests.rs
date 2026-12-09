@@ -10710,13 +10710,17 @@ fn a_brushs_string_is_kept_in_klads_settings_across_a_restart_and_not_in_the_dra
         h.query_all_by_label_contains("string px").next().is_some(),
         "the brush window has the string next to the stabiliser"
     );
+    assert!(
+        !Settings::default().string_finish,
+        "finish at the pointer starts off, so a lifted pen leaves the line at the brush"
+    );
     h.state_mut().settings.strings.insert("ink".into(), 22.0);
-    h.state_mut().settings.string_finish = false;
+    h.state_mut().settings.string_finish = true;
     h.state_mut().settings_dirty = true;
     h.run_steps(2);
     let kept = Settings::load(&file);
     assert_eq!(kept.strings.get("ink"), Some(&22.0));
-    assert!(!kept.string_finish);
+    assert!(kept.string_finish);
     let mut again = editor(&path);
     again.settings = kept;
     assert_eq!(again.string_px(), 22.0, "the ink brush keeps its string");

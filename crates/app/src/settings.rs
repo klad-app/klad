@@ -105,7 +105,7 @@ pub struct Settings {
     pub colour_model: crate::color::Model,
     #[serde(default, rename = "brushStrings", skip_serializing_if = "BTreeMap::is_empty")]
     pub strings: BTreeMap<String, f32>,
-    #[serde(default = "yes", rename = "stringFinish")]
+    #[serde(default, rename = "stringFinish", skip_serializing_if = "std::ops::Not::not")]
     pub string_finish: bool,
 }
 
@@ -143,7 +143,7 @@ impl Default for Settings {
             real_size_scale: 1,
             colour_model: crate::color::Model::default(),
             strings: BTreeMap::new(),
-            string_finish: true,
+            string_finish: false,
         }
     }
 }
