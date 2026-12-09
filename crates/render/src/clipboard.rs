@@ -8,6 +8,7 @@ fn stand_in() -> Option<std::path::PathBuf> {
 }
 
 pub fn read() -> Result<Picture> {
+    klad_core::roots::refuse("Reading the clipboard")?;
     if let Some(file) = stand_in() {
         let bytes = std::fs::read(&file).map_err(|_| anyhow!("the clipboard holds no picture"))?;
         return decode(&bytes);

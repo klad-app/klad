@@ -153,7 +153,10 @@ pub fn font(bundle: &Path, name: Option<&str>) -> Result<()> {
     };
     let file = Path::new(name);
     let (made, weight) = match file.is_file() {
-        true => (klad_render::assets::import_font(bundle, file)?, None),
+        true => {
+            klad_core::roots::check(file)?;
+            (klad_render::assets::import_font(bundle, file)?, None)
+        }
         false => {
             let chosen = bring(bundle, name)?;
             if let Some(family) = &chosen.fetched {

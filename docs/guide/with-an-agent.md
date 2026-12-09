@@ -13,7 +13,7 @@ No terminal needed.
 3. Quit the app and open it again, as its row says. klad shows up among its tools, and its row in klad turns from amber to green.
 4. Ask in your own words: "Paint a red apple in a new klad drawing and open it in klad." **Copy** next to the example puts it on the clipboard. The app may ask before it uses klad the first time: allow it.
 
-Agents work in your drawings folder and the folders of drawings you opened lately. To let them work somewhere else, open **Where your agent may work** in the same window and click **Add a folder…**.
+Agents work in your drawings folder and the folders of drawings you opened lately. Every file they read or write is in one of these folders: a picture to import, an export, a copy of a drawing. To let them work somewhere else, such as a game project they export to, open **Where your agent may work** in the same window and click **Add a folder…**.
 
 ## In a terminal
 

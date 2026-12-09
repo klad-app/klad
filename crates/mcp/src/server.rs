@@ -232,7 +232,13 @@ impl Server {
         &self,
         work: impl FnOnce(Klad) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        let klad = self.klad.clone();
+        Self::off(self.klad.clone(), work).await
+    }
+
+    async fn off<T: Send + 'static>(
+        klad: Klad,
+        work: impl FnOnce(Klad) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
         tokio::task::spawn_blocking(move || work(klad))
             .await
             .map_err(|e| format!("klad stopped: {e}"))?
@@ -363,7 +369,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Run any other klad command on a drawing, such as export, info, frames, palette, undo or redo, with its arguments as a list. Commands that leave the drawing (open, watch, install and the like) are refused: use open to show a drawing."
+        description = "Run any other klad command on a drawing, such as export, info, frames, palette, undo or redo, with its arguments as a list. Every file it reads or writes is in the folders klad works in; a relative path is in the first of them. Commands that leave the drawing (open, watch, install and the like) are refused: use open to show a drawing."
     )]
     async fn run(&self, Parameters(args): Parameters<RunArgs>) -> CallToolResult {
         let command = args.command.trim().trim_start_matches("klad ").to_string();
@@ -386,10 +392,8 @@ impl Server {
             .chain(path.map(|p| p.display().to_string()))
             .chain(args.args)
             .collect();
-        match self
-            .blocking(move |klad| klad.run(&line).map_err(|e| e.to_string()))
-            .await
-        {
+        let klad = self.klad.confined(&self.config.roots);
+        match Self::off(klad, move |klad| klad.run(&line).map_err(|e| e.to_string())).await {
             Ok(text) if text.trim().is_empty() => said("done"),
             Ok(text) => said(text),
             Err(e) => failed(e),

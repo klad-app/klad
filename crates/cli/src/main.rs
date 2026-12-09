@@ -29,6 +29,7 @@ mod pixelise;
 mod preview;
 mod psdfile;
 mod rig;
+mod roots;
 mod scene;
 mod shapes;
 mod sheet;
@@ -39,7 +40,7 @@ mod svgout;
 
 use agent::{Look, Output};
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use klad_brush::BrushSet;
 use klad_core::bundle::{Blank, Bundle};
 use klad_core::doc::Kind;
@@ -1489,7 +1490,7 @@ enum Command {
             conflicts_with_all = ["cells", "path", "color", "erase"],
             help = "Draw a grid of characters from a file (- reads stdin): a legend (i = ink), a blank line, then one row of characters per row of pixels"
         )]
-        grid: Option<String>,
+        grid: Option<PathBuf>,
         #[arg(
             long,
             value_parser = parse_cell,
@@ -3548,7 +3549,10 @@ fn pixel_size(text: &str) -> Result<(u32, u32)> {
 }
 
 fn run() -> Result<()> {
-    match Cli::parse().command {
+    let mut cli = Cli::command();
+    let matches = cli.get_matches_mut();
+    roots::args(&cli, &matches)?;
+    match Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit()).command {
         Command::Import {
             files,
             clipboard,
@@ -4837,9 +4841,9 @@ fn run() -> Result<()> {
                 None => color,
             };
             if let Some(source) = grid {
-                let text = match source.as_str() {
-                    "-" => std::io::read_to_string(std::io::stdin()).context("reading the grid from stdin")?,
-                    file => std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?,
+                let text = match source.to_str() {
+                    Some("-") => std::io::read_to_string(std::io::stdin()).context("reading the grid from stdin")?,
+                    _ => std::fs::read_to_string(&source).with_context(|| format!("reading {}", source.display()))?,
                 };
                 let (legend, rows) = klad_core::pixel::parse_text(&text)?;
                 let at = match tile {
@@ -7021,6 +7025,7 @@ fn palette_source(source: &str) -> Result<Vec<klad_core::doc::Swatch>> {
         return Ok(shipped.swatches());
     }
     let path = Path::new(source);
+    klad_core::roots::check(path)?;
     if !path.is_file() {
         bail!(
             "{source:?} is not a palette that comes with klad ({}) or a palette file (.hex or .gpl)",

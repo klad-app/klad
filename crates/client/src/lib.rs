@@ -48,9 +48,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 const NONE: [&str; 0] = [];
 
+pub const ROOTS: &str = "KLAD_ROOTS";
+
 #[derive(Clone, Debug)]
 pub struct Klad {
     program: PathBuf,
+    roots: Option<Vec<PathBuf>>,
 }
 
 impl Default for Klad {
@@ -67,6 +70,20 @@ impl Klad {
     pub fn at(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
+            roots: None,
+        }
+    }
+
+    pub fn confined(&self, roots: &[PathBuf]) -> Self {
+        Self {
+            program: self.program.clone(),
+            roots: Some(
+                roots
+                    .iter()
+                    .filter(|r| std::env::join_paths([r]).is_ok())
+                    .cloned()
+                    .collect(),
+            ),
         }
     }
 
@@ -117,7 +134,17 @@ impl Klad {
             command: command.clone(),
             source,
         };
-        let mut child = Command::new(&self.program)
+        let mut process = Command::new(&self.program);
+        if let Some(roots) = &self.roots {
+            process.env(ROOTS, std::env::join_paths(roots).unwrap_or_default());
+            process.current_dir(
+                roots
+                    .iter()
+                    .find(|r| r.is_dir())
+                    .map_or_else(std::env::temp_dir, PathBuf::clone),
+            );
+        }
+        let mut child = process
             .args(&args)
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())

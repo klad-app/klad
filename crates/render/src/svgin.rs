@@ -588,7 +588,10 @@ pub fn read(text: &str, near: &Path, picture: Picture) -> Result<Read> {
                     let href = a.get("href").cloned().unwrap_or_default();
                     let bytes = match href.split_once("base64,") {
                         Some((_, data)) => unbase64(data),
-                        None => std::fs::read(near.join(&href)).unwrap_or_default(),
+                        None => Some(near.join(&href))
+                            .filter(|file| klad_core::roots::check(file).is_ok())
+                            .and_then(|file| std::fs::read(file).ok())
+                            .unwrap_or_default(),
                     };
                     let f = |k: &str| a.get(k).and_then(|v| length(v)).unwrap_or(0.0);
                     match picture(&bytes) {
