@@ -103,6 +103,10 @@ pub struct Settings {
     pub real_size_scale: u32,
     #[serde(default, rename = "colourModel")]
     pub colour_model: crate::color::Model,
+    #[serde(default, rename = "brushStrings", skip_serializing_if = "BTreeMap::is_empty")]
+    pub strings: BTreeMap<String, f32>,
+    #[serde(default = "yes", rename = "stringFinish")]
+    pub string_finish: bool,
 }
 
 fn one_u32() -> u32 {
@@ -138,6 +142,8 @@ impl Default for Settings {
             real_size_shown: false,
             real_size_scale: 1,
             colour_model: crate::color::Model::default(),
+            strings: BTreeMap::new(),
+            string_finish: true,
         }
     }
 }

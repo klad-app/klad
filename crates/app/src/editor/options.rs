@@ -334,6 +334,25 @@ impl Editor {
             .hint(super::straight::HINT);
     }
 
+    pub(super) fn string_options(&mut self, ui: &mut egui::Ui) {
+        let key = self.string_key();
+        let mut px = self.string_px();
+        let pulled = crate::widgets::labelled_slider(ui, "string px", egui::Slider::new(&mut px, 0.0..=200.0))
+            .hint("the brush hangs this far behind the pen on a string and moves only when the string is taut, so the line stays smooth while the hand wobbles; 0 is off; kept for this brush")
+            .changed();
+        let finished = ui
+            .checkbox(&mut self.settings.string_finish, "finish at the pointer")
+            .hint("with a string: on lifting, the line runs on to where the pen is; off, it ends at the brush")
+            .changed();
+        if pulled {
+            match px > 0.0 {
+                true => self.settings.strings.insert(key, px),
+                false => self.settings.strings.remove(&key),
+            };
+        }
+        self.settings_dirty |= pulled || finished;
+    }
+
     fn brush_more(&mut self, ui: &mut egui::Ui) -> Result<()> {
         ui.horizontal(|ui| {
             ui.label("draws");
@@ -371,6 +390,7 @@ impl Editor {
             egui::Slider::new(&mut t.smoothing, 0.0..=100.0),
         )
         .hint("evens out pressure over this many ms");
+        self.string_options(ui);
         if ui
             .button("reset brush")
             .hint("the brush's own settings again")
@@ -452,6 +472,7 @@ impl Editor {
                     .hint("the pencil is a square of this many pixels a side; [ and ] change it");
                     ui.checkbox(&mut self.pixel_perfect, "pixel perfect")
                         .hint("a one-pixel line drops the corner pixels a hand leaves, so curves stay one pixel thin");
+                    self.string_options(ui);
                     self.pixel_inks(ui);
                     note(ui, RichText::new("draws whole pixels in the palette colour; shift click: a straight line from the last pixel")
                             .color(theme::WEAK));
@@ -463,7 +484,7 @@ impl Editor {
                         self.check(|e| e.brush_more(ui));
                     })
                     .response
-                    .hint("hardness, feather, pressure curve, taper, stabiliser and smoothing");
+                    .hint("hardness, feather, pressure curve, taper, stabiliser, string and smoothing");
                     self.command_button(ui, Cmd::BrushWindow, Some("edit"));
                     if self.brush_figure != super::straight::Figure::Free {
                         self.figure_choice(ui);

@@ -498,6 +498,7 @@ impl Editor {
                         "pressure smoothing ms",
                         "evens out pressure over this many ms",
                     );
+                    self.string_options(ui);
                 });
                 ui.separator();
                 if let Some(d) = def.dual.as_mut() {

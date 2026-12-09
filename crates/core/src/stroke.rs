@@ -497,11 +497,81 @@ pub fn marks(strokes: impl IntoIterator<Item = Stroke>) -> Vec<Mark> {
     strokes.into_iter().map(Mark::Stroke).collect()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lazy {
+    length: f32,
+    at: Option<[f32; 2]>,
+    pointer: Option<[f32; 2]>,
+    owed: f32,
+}
+
+impl Lazy {
+    pub fn new(length: f32) -> Self {
+        Self {
+            length: length.max(0.0),
+            ..Self::default()
+        }
+    }
+
+    pub fn point(&self) -> Option<[f32; 2]> {
+        self.at
+    }
+
+    pub fn pull(&mut self, x: f32, y: f32, dt: f32) -> Option<([f32; 2], f32)> {
+        self.pointer = Some([x, y]);
+        self.owed += dt.max(0.0);
+        let to = match self.at {
+            None => [x, y],
+            Some([ax, ay]) => {
+                let (dx, dy) = (x - ax, y - ay);
+                let reach = libm::sqrtf(dx * dx + dy * dy);
+                if reach <= self.length {
+                    return None;
+                }
+                let k = self.length / reach;
+                [x - dx * k, y - dy * k]
+            }
+        };
+        self.at = Some(to);
+        Some((to, std::mem::take(&mut self.owed)))
+    }
+
+    pub fn finish(&mut self) -> Option<([f32; 2], f32)> {
+        let pointer = self.pointer.filter(|p| self.at != Some(*p))?;
+        self.at = Some(pointer);
+        Some((pointer, std::mem::take(&mut self.owed)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fill::{Coverage, FillRef, FillSource, Seed};
     use crate::synth::Synth;
+
+    #[test]
+    fn a_string_holds_the_point_until_the_pointer_pulls_it_taut() {
+        let mut lazy = Lazy::new(10.0);
+        assert_eq!(
+            lazy.pull(0.0, 0.0, 0.0),
+            Some(([0.0, 0.0], 0.0)),
+            "it starts where the pen goes down"
+        );
+        assert_eq!(lazy.pull(6.0, 0.0, 4.0), None, "inside the string nothing moves");
+        assert_eq!(lazy.pull(-3.0, 7.0, 4.0), None);
+        assert_eq!(
+            lazy.pull(25.0, 0.0, 4.0),
+            Some(([15.0, 0.0], 12.0)),
+            "pulled taut it trails the pointer by the string, with the time it waited"
+        );
+        assert_eq!(lazy.point(), Some([15.0, 0.0]));
+        assert_eq!(
+            lazy.finish(),
+            Some(([25.0, 0.0], 0.0)),
+            "finishing runs on to the pointer"
+        );
+        assert_eq!(lazy.finish(), None, "once");
+    }
 
     #[test]
     fn cel_round_trip_is_exact() {

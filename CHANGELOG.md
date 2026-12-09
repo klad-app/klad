@@ -4,6 +4,7 @@
 
 ### Added
 
+- A pulled string for every brush, the eraser, the smudge tool and the pixel pencil: set a string in px in the brush options or the brush window, and the brush hangs that far behind the pen and only moves when the string is pulled taut, so the line stays smooth while your hand wobbles. A ring shows the string while you paint. Finish at the pointer (on by default) draws the line on to the pen when you lift. Each brush keeps its own length in klad's settings, so drawings stay as they are. `klad stroke --string 20` and `"string": 20` in a stroke op do the same for an agent.
 - A smudge and blend tool on the tool strip, under the eraser and in the Tools menu: it paints with the smudge, the blender or your own brushes that smudge or blend, keeps its own brush and size, and its brush tiles show only those brushes. The brush tool's tiles no longer show them.
 - An eyedropper tool on the tool strip, on I: click or drag over a colour and let go to take it, with a ring at the pen showing the new colour against the one you had; shift takes it from the active layer only, and on a pixel layer it takes the palette colour. Alt with the brush or fill still picks a colour as before. I still inserts a frame while the timeline is in use.
 - `klad-client` gives the notes klad printed beside a command's text: `Klad::ran` and `Drawing::ran`, such as a picture left out of a render.

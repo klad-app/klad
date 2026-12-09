@@ -1,4 +1,4 @@
-use klad_core::stroke::{PRESSURE_STEPS, Sample};
+use klad_core::stroke::{Lazy, PRESSURE_STEPS, Sample};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -46,6 +46,9 @@ pub struct Recorder {
     recent: VecDeque<(f32, Raw)>,
     now: f32,
     pressure: Option<f32>,
+    string: Option<Lazy>,
+    finish_at_pointer: bool,
+    pointer: Option<Raw>,
 }
 
 impl Recorder {
@@ -57,10 +60,34 @@ impl Recorder {
             recent: VecDeque::new(),
             now: 0.0,
             pressure: None,
+            string: None,
+            finish_at_pointer: false,
+            pointer: None,
         }
     }
 
-    pub fn push(&mut self, raw: Raw) -> Sample {
+    pub fn with_string(mut self, length: f32, finish_at_pointer: bool) -> Self {
+        self.string = (length > 0.0).then(|| Lazy::new(length));
+        self.finish_at_pointer = finish_at_pointer;
+        self
+    }
+
+    pub fn string_point(&self) -> Option<[f32; 2]> {
+        self.string.and_then(|s| s.point())
+    }
+
+    pub fn push(&mut self, raw: Raw) -> Option<Sample> {
+        self.pointer = Some(raw);
+        let pulled = match self.string.as_mut() {
+            None => Some(raw),
+            Some(string) => string
+                .pull(raw.x, raw.y, raw.dt_ms)
+                .map(|([x, y], dt_ms)| Raw { x, y, dt_ms, ..raw }),
+        };
+        pulled.map(|raw| self.record(raw))
+    }
+
+    fn record(&mut self, raw: Raw) -> Sample {
         let dt = raw.dt_ms.max(0.0);
         self.now += dt;
         let target = self.curve.apply(raw.pressure);
@@ -72,7 +99,12 @@ impl Recorder {
         };
         self.pressure = Some(pressure);
         self.recent.push_back((self.now, raw));
-        while self.recent.len() > 1 && self.recent.front().is_some_and(|(t, _)| self.now - t > self.window_ms) {
+        while self.recent.len() > 1
+            && self
+                .recent
+                .front()
+                .is_some_and(|(t, _)| self.window_ms <= 0.0 || self.now - t > self.window_ms)
+        {
             self.recent.pop_front();
         }
         let (x, y) = self.centre();
@@ -89,9 +121,15 @@ impl Recorder {
     }
 
     pub fn finish(&mut self) -> Vec<Sample> {
+        let on = match (self.finish_at_pointer, self.string.as_mut(), self.pointer) {
+            (true, Some(string), Some(pointer)) => {
+                string.finish().map(|([x, y], dt_ms)| Raw { x, y, dt_ms, ..pointer })
+            }
+            _ => None,
+        };
+        let mut out: Vec<Sample> = on.map(|raw| self.record(raw)).into_iter().collect();
         let pressure = self.pressure.unwrap_or(0.0);
         let tilt = self.recent.back().map_or((0.0, 0.0), |(_, r)| r.tilt);
-        let mut out = Vec::new();
         while self.recent.len() > 1 {
             self.recent.pop_front();
             let (x, y) = self.centre();
@@ -140,7 +178,7 @@ mod tests {
     fn without_filters_samples_pass_straight_through() {
         let mut rec = Recorder::new(PressureCurve::default(), 0.0, 0.0);
         let points = [raw(1.0, 2.0, 0.3), raw(5.5, 2.25, 0.6), raw(9.0, 4.0, 0.2)];
-        let out: Vec<Sample> = points.iter().map(|p| rec.push(*p)).collect();
+        let out: Vec<Sample> = points.iter().filter_map(|p| rec.push(*p)).collect();
         let direct: Vec<Sample> = points
             .iter()
             .map(|p| Sample::quantize(p.x, p.y, p.pressure, p.tilt, p.dt_ms))
@@ -155,7 +193,7 @@ mod tests {
             .map(|i| raw(i as f32 * 2.0, 100.0 + if i % 2 == 0 { 3.0 } else { -3.0 }, 0.5))
             .collect();
         let mut rec = Recorder::new(PressureCurve::default(), 40.0, 0.0);
-        let mut out: Vec<Sample> = wobbly.iter().map(|r| rec.push(*r)).collect();
+        let mut out: Vec<Sample> = wobbly.iter().filter_map(|r| rec.push(*r)).collect();
         let lagging = out.last().unwrap().pos().0;
         assert!(lagging < 398.0 - 5.0, "lags behind the pen: {lagging}");
         out.extend(rec.finish());
@@ -169,12 +207,44 @@ mod tests {
     }
 
     #[test]
+    fn a_string_keeps_a_wobbling_pen_on_a_smooth_line_and_finishes_where_asked() {
+        let wobbly: Vec<Raw> = (0..120)
+            .map(|i| raw(i as f32 * 2.0, 100.0 + if i % 2 == 0 { 4.0 } else { -4.0 }, 0.5))
+            .collect();
+        let drawn = |finish: bool| {
+            let mut rec = Recorder::new(PressureCurve::default(), 0.0, 0.0).with_string(12.0, finish);
+            let mut out: Vec<Sample> = wobbly.iter().filter_map(|r| rec.push(*r)).collect();
+            out.extend(rec.finish());
+            out
+        };
+        let out = drawn(true);
+        assert!(out.len() < wobbly.len(), "moves inside the string give no samples");
+        let off = out[10..out.len() - 1]
+            .iter()
+            .map(|s| (s.pos().1 - 100.0).abs())
+            .fold(0.0f32, f32::max);
+        assert!(off < 1.0, "the line stays within a pixel of straight: {off}");
+        assert_eq!(out.last().unwrap().pos(), (238.0, 96.0), "on: it ends at the pointer");
+        let short = drawn(false).last().unwrap().pos();
+        assert!(
+            (225.0..228.0).contains(&short.0),
+            "off: it ends at the brush point, a string behind: {short:?}"
+        );
+        let total: f32 = out.iter().map(|s| f32::from(s.dt_ms)).sum();
+        assert!(total > 0.0, "the time the pen waited is kept");
+    }
+
+    #[test]
     fn pressure_smoothing_calms_jitter_without_losing_the_level() {
         let jittery: Vec<Raw> = (0..120)
             .map(|i| raw(i as f32, 0.0, if i % 2 == 0 { 0.4 } else { 0.6 }))
             .collect();
         let mut rec = Recorder::new(PressureCurve::default(), 0.0, 20.0);
-        let out: Vec<f32> = jittery.iter().map(|r| rec.push(*r).pressure()).collect();
+        let out: Vec<f32> = jittery
+            .iter()
+            .filter_map(|r| rec.push(*r))
+            .map(|s| s.pressure())
+            .collect();
         let tail = &out[60..];
         let (lo, hi) = tail
             .iter()
