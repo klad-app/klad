@@ -1215,6 +1215,20 @@ impl Document {
             .collect()
     }
 
+    pub fn pictures(&self) -> BTreeSet<String> {
+        let mut nodes = Vec::new();
+        self.all_layers()
+            .iter()
+            .for_each(|l| l.cels().iter().for_each(|c| walk_nodes(&c.nodes, &mut nodes)));
+        nodes
+            .iter()
+            .filter_map(|n| match &n.shape {
+                Shape::Image(p) => Some(p.src.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn ids(&self) -> BTreeSet<String> {
         self.all_layers()
             .iter()

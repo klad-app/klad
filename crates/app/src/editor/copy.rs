@@ -283,12 +283,16 @@ impl Editor {
         let mut found = Vec::new();
         shapes.iter().for_each(|s| sources(s, &mut found));
         let root = self.scene.bundle.root.clone();
+        let images = klad_render::assets::IMAGES;
         found
             .iter()
-            .filter(|src| !src.contains("..") && !std::path::Path::new(src).is_absolute())
-            .filter(|src| !root.join(src).exists() && from.join(src).is_file())
-            .try_fold(0, |n, src| {
-                klad_core::bundle::write_atomic(&root.join(src), &std::fs::read(from.join(src))?)?;
+            .filter_map(|src| {
+                let ours = klad_render::assets::own(&root, images, src)?;
+                let theirs = klad_render::assets::own(&from, images, src)?;
+                (!ours.exists() && theirs.is_file()).then_some((ours, theirs))
+            })
+            .try_fold(0, |n, (ours, theirs)| {
+                klad_core::bundle::write_atomic(&ours, &std::fs::read(theirs)?)?;
                 Ok(n + 1)
             })
     }

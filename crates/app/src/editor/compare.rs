@@ -19,7 +19,7 @@ pub(super) fn reference_image(root: &Path, doc: &klad_core::doc::Document) -> Op
         .flat_map(|l| l.cels().iter())
         .flat_map(|c| c.nodes.iter())
         .find_map(|n| match &n.shape {
-            Shape::Image(p) => Some(root.join(klad_render::assets::IMAGES).join(&p.src)),
+            Shape::Image(p) => klad_render::assets::own(root, klad_render::assets::IMAGES, &p.src),
             _ => None,
         })
 }

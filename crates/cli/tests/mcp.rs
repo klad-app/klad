@@ -356,3 +356,51 @@ fn run_reads_and_writes_files_only_inside_the_folders_klad_works_in() {
     assert!(!failed, "the other tools still work");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_agent_is_told_when_a_picture_is_left_out_of_what_it_sees() {
+    let dir = scratch("left-out");
+    let (home, root) = (dir.join("home"), dir.join("drawings"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let mut s = Session::start(&home, &root);
+    s.text(
+        "new",
+        json!({"drawing": "frame", "width": 64, "height": 64, "background": "#ffffff"}),
+    );
+    s.text(
+        "edit",
+        json!({"drawing": "frame", "ops": [{"op": "add", "layer": {"kind": "vector", "name": "pictures"}}]}),
+    );
+    let layers: Value = serde_json::from_str(&s.text("read", json!({"drawing": "frame", "what": "layers"}))).unwrap();
+    let layer = layers["layers"]
+        .as_array()
+        .and_then(|l| l.iter().find(|l| l["kind"] == "vector"))
+        .and_then(|l| l["id"].as_str())
+        .unwrap_or_else(|| panic!("a vector layer: {layers}"))
+        .to_string();
+    s.text(
+        "edit",
+        json!({"drawing": "frame", "ops": [{"op": "add", "node": {"type": "image", "src": "gone.png", "x": 0, "y": 0, "w": 64, "h": 64}, "in": layer, "frame": 0}]}),
+    );
+    let (failed, seen) = s.call("look", json!({"drawing": "frame"}));
+    let said = seen
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!failed && seen[0]["type"] == "image", "the rest of the drawing shows: {said}");
+    assert!(
+        said.contains("note: the picture gone.png is not in the bundle's images folder"),
+        "look says which picture it left out: {said}"
+    );
+    let exported = s.text(
+        "run",
+        json!({"command": "export", "drawing": "frame", "args": ["--svg", "-o", "frame.svg"]}),
+    );
+    assert!(
+        exported.contains("note: the picture gone.png"),
+        "and so does any other command: {exported}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

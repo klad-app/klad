@@ -384,7 +384,7 @@ impl Bundle {
 
     pub fn brush(&self, id: &str) -> Result<Option<BrushDef>> {
         let path = self.brush_path(id);
-        if path.exists() {
+        if path.exists() && within(&self.root, &path) {
             let def = BrushDef::parse(&fs::read_to_string(&path)?).with_context(|| format!("brush {id}"))?;
             return Ok(Some(def));
         }

@@ -10533,5 +10533,53 @@ fn a_picture_that_links_out_of_the_drawing_shows_as_missing_and_the_editor_says_
             .any(|m| m.contains("linked.png leads outside the drawing, so klad leaves it out")),
         "and the editor says why: {said:?}"
     );
+    let (_, later) = shown("later");
+    assert!(
+        !later.iter().any(|m| m.contains("gone.png") || m.contains("linked.png")),
+        "a drawing opened later is not told about pictures the others left out: {later:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn pasting_shapes_into_another_drawing_brings_their_pictures_but_never_one_that_links_out() {
+    let dir = std::env::temp_dir().join(format!("draw-ui-paste-pictures-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let red = klad_render::assets::encode_png(&klad_render::assets::Rgba {
+        width: 4,
+        height: 4,
+        pixels: [255u8, 0, 0, 255].repeat(16),
+    })
+    .unwrap();
+    std::fs::write(dir.join("red.png"), &red).unwrap();
+    let made = |name: &str| {
+        let path = dir.join(format!("{name}.klad"));
+        let mut doc = Document::new(64, 64);
+        doc.layers.push(Layer::paint("l1", "ink", "c1"));
+        doc.next_id = 10;
+        Bundle::create(&path, doc).unwrap();
+        std::fs::create_dir_all(path.join("images")).unwrap();
+        path
+    };
+    let from = made("from");
+    std::fs::write(from.join("images/own.png"), &red).unwrap();
+    std::os::unix::fs::symlink(dir.join("red.png"), from.join("images/out.png")).unwrap();
+    let to = made("to");
+    let picture = |src: &str| serde_json::json!({"type": "image", "src": src, "x": 0, "y": 0, "w": 4, "h": 4});
+    let mut e = editor(&to);
+    e.shape_clip = Some(vec![picture("own.png"), picture("out.png")]);
+    e.shape_from = Some(from.clone());
+    e.paste().unwrap();
+    assert_eq!(
+        std::fs::read(to.join("images/own.png")).ok(),
+        Some(red),
+        "the picture comes along"
+    );
+    assert!(
+        !to.join("images/out.png").exists(),
+        "a picture that links out of the drawing it came from stays behind"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

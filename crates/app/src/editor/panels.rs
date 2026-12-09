@@ -270,8 +270,19 @@ impl Editor {
     }
 
     fn tell_left_out(&mut self) {
-        let new: Vec<String> = klad_render::assets::left_out()
-            .into_iter()
+        let leavings = klad_render::assets::leavings();
+        if leavings == self.leavings {
+            return;
+        }
+        self.leavings = leavings;
+        let new: Vec<String> = self
+            .scene
+            .bundle
+            .doc
+            .pictures()
+            .iter()
+            .filter_map(|src| klad_render::assets::image(src).err())
+            .map(|e| format!("{e:#}"))
             .filter(|why| self.left_out.insert(why.clone()))
             .collect();
         new.into_iter().for_each(|why| self.say(Tone::Info, why));

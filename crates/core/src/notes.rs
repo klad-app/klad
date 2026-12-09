@@ -37,8 +37,10 @@ fn selection_path(bundle: &Bundle) -> PathBuf {
 }
 
 pub fn read(bundle: &Bundle) -> Vec<Note> {
-    fs::read_to_string(notes_path(bundle))
-        .ok()
+    let path = notes_path(bundle);
+    crate::bundle::within(&bundle.root, &path)
+        .then(|| fs::read_to_string(path).ok())
+        .flatten()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
 }
@@ -100,7 +102,9 @@ pub fn clear_done(bundle: &Bundle) -> Result<usize> {
 }
 
 pub fn read_selection(bundle: &Bundle) -> Option<Selection> {
-    serde_json::from_str(&fs::read_to_string(selection_path(bundle)).ok()?).ok()
+    let path = selection_path(bundle);
+    crate::bundle::within(&bundle.root, &path).then_some(())?;
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
 pub fn write_selection(bundle: &Bundle, layer: Option<String>, nodes: Vec<String>, frame: u32) -> Result<()> {

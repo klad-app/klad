@@ -4,6 +4,7 @@ use klad_core::rng::{FNV_OFFSET, fnv};
 use skia_safe::{AlphaType, ColorSpace, ColorType, Data, Image, ImageInfo, images};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const IMAGES: &str = "images";
@@ -13,8 +14,10 @@ static ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static PICTURES: Mutex<BTreeMap<String, Image>> = Mutex::new(BTreeMap::new());
 static TYPEFACES: Mutex<BTreeMap<String, Arc<Vec<u8>>>> = Mutex::new(BTreeMap::new());
 static LEFT_OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LEAVINGS: AtomicU64 = AtomicU64::new(0);
 
 pub fn leave_out(why: String) {
+    LEAVINGS.fetch_add(1, Ordering::Relaxed);
     let mut left = LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner());
     if !left.contains(&why) {
         left.push(why);
@@ -25,6 +28,10 @@ pub fn left_out() -> Vec<String> {
     LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+pub fn leavings() -> u64 {
+    LEAVINGS.load(Ordering::Relaxed)
+}
+
 pub fn add_root(root: &Path) {
     let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
     if !roots.iter().any(|r| r == root) {
@@ -32,37 +39,50 @@ pub fn add_root(root: &Path) {
     }
 }
 
-fn find(folder: &str, name: &str) -> Option<PathBuf> {
+pub fn own(root: &Path, folder: &str, name: &str) -> Option<PathBuf> {
     let mut parts = Path::new(name).components();
-    if !matches!(
+    let plain = matches!(
         (parts.next(), parts.next()),
         (Some(std::path::Component::Normal(_)), None)
-    ) {
-        return None;
-    }
+    );
+    let path = root.join(folder).join(name);
+    (plain && klad_core::bundle::within(root, &path)).then_some(path)
+}
+
+pub fn read_own(root: &Path, folder: &str, name: &str) -> Option<Vec<u8>> {
+    own(root, folder, name).and_then(|path| std::fs::read(path).ok())
+}
+
+fn roots() -> Vec<PathBuf> {
     let added = ROOTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    added
+    added.into_iter().chain(klad_core::bundle::opened()).collect()
+}
+
+fn find(folder: &str, name: &str) -> Option<PathBuf> {
+    roots()
         .into_iter()
-        .chain(klad_core::bundle::opened())
-        .map(|root| {
-            let path = root.join(folder).join(name);
-            (root, path)
-        })
-        .find(|(root, p)| p.exists() && klad_core::bundle::within(root, p))
-        .map(|(_, p)| p)
+        .filter_map(|root| own(&root, folder, name))
+        .find(|p| p.exists())
 }
 
 fn missing(folder: &str, name: &str, what: &str, otherwise: &str) -> anyhow::Error {
-    let outside = ROOTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .into_iter()
-        .chain(klad_core::bundle::opened())
-        .any(|root| root.join(folder).join(name).exists());
-    match outside {
-        true => anyhow!("the {what} {name} leads outside the drawing, so klad leaves it out"),
+    match roots().into_iter().any(|root| root.join(folder).join(name).exists()) {
+        true => leads_out(what, name),
         false => anyhow!("the {what} {name} {otherwise}"),
+    }
+}
+
+fn leads_out(what: &str, name: &str) -> anyhow::Error {
+    anyhow!("the {what} {name} leads outside the drawing, so klad leaves it out")
+}
+
+const NOT_IN_IMAGES: &str = "is not in the bundle's images folder";
+
+pub fn lost_picture(root: &Path, src: &str) -> anyhow::Error {
+    match (root.join(IMAGES).join(src).exists(), own(root, IMAGES, src).is_some()) {
+        (false, _) => anyhow!("the picture {src} {NOT_IN_IMAGES}"),
+        (true, false) => leads_out("picture", src),
+        (true, true) => anyhow!("the picture {src} cannot be read"),
     }
 }
 
@@ -169,7 +189,7 @@ pub fn image(src: &str) -> Result<Image> {
         return Ok(found.clone());
     }
     let path =
-        find(IMAGES, src).ok_or_else(|| missing(IMAGES, src, "picture", "is not in the bundle's images folder"))?;
+        find(IMAGES, src).ok_or_else(|| missing(IMAGES, src, "picture", NOT_IN_IMAGES))?;
     let rgba = decode(&std::fs::read(&path)?).with_context(|| format!("picture {src}"))?;
     let info = ImageInfo::new(
         (rgba.width as i32, rgba.height as i32),

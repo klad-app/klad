@@ -257,9 +257,9 @@ impl Editor {
     }
 
     fn font_bytes(&mut self, file: &str) -> Option<Arc<Vec<u8>>> {
-        match std::fs::read(self.scene.bundle.root.join(klad_render::assets::FONTS).join(file)) {
-            Ok(bytes) => Some(Arc::new(bytes)),
-            Err(_) => {
+        match klad_render::assets::read_own(&self.scene.bundle.root, klad_render::assets::FONTS, file) {
+            Some(bytes) => Some(Arc::new(bytes)),
+            None => {
                 self.say(
                     Tone::Refused,
                     format!("the font {file} is not in the drawing; pick another in layer settings"),
@@ -1107,7 +1107,7 @@ impl Editor {
             let root = self.scene.bundle.root.clone();
             if let Some(t) = self.text_edit.as_mut().filter(|t| t.id.is_none())
                 && let Ok(chosen) = fonts::bring(&root, &name)
-                && let Ok(bytes) = std::fs::read(root.join(klad_render::assets::FONTS).join(&chosen.file))
+                && let Some(bytes) = klad_render::assets::read_own(&root, klad_render::assets::FONTS, &chosen.file)
             {
                 t.text.font = chosen.file;
                 t.text.weight = chosen.weight;
@@ -1196,8 +1196,7 @@ impl Editor {
         let root = self.scene.bundle.root.clone();
         match fonts::bring(&root, name) {
             Ok(chosen) => {
-                let varies = std::fs::read(root.join(klad_render::assets::FONTS).join(&chosen.file))
-                    .ok()
+                let varies = klad_render::assets::read_own(&root, klad_render::assets::FONTS, &chosen.file)
                     .and_then(|b| typeset::weight_axis(&b))
                     .is_some();
                 let weight = match chosen.weight {

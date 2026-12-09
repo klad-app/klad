@@ -4756,6 +4756,16 @@ fn files_in_a_drawing_that_are_links_leading_out_of_it_are_left_out() {
             "and klad says so: {said}"
         );
     });
+    let svg = at("art.svg");
+    let (done, said) = klad(&["export", &art, "--svg", "-o", &svg], None);
+    assert!(done, "{said}");
+    let name = picture.file_name().unwrap().to_string_lossy().to_string();
+    let exported = std::fs::read_to_string(&svg).unwrap();
+    assert!(
+        exported.contains(&format!("href=\"{name}\"")),
+        "an SVG export names the picture that links outside instead of carrying it: {exported}"
+    );
+    assert!(said.contains("leads outside the drawing, so klad leaves it out"), "{said}");
 
     let theirs = at("outside/theirs.klad");
     ok(&["new", &theirs, "--width", "32", "--height", "32"]);

@@ -260,10 +260,12 @@ impl Writer<'_> {
                 );
             }
             Shape::Image(p) => {
-                let file = self.root.join(crate::assets::IMAGES).join(&p.src);
-                let href = match std::fs::read(&file) {
-                    Ok(bytes) => format!("data:image/png;base64,{}", base64(&bytes)),
-                    Err(_) => escape(&p.src),
+                let href = match crate::assets::read_own(self.root, crate::assets::IMAGES, &p.src) {
+                    Some(bytes) => format!("data:image/png;base64,{}", base64(&bytes)),
+                    None => {
+                        crate::assets::leave_out(format!("{:#}", crate::assets::lost_picture(self.root, &p.src)));
+                        escape(&p.src)
+                    }
                 };
                 let opacity = match node.opacity < 1.0 {
                     true => format!(" opacity=\"{}\"", num(node.opacity)),

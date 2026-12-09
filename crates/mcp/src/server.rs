@@ -134,6 +134,14 @@ fn said(text: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(text)])
 }
 
+fn noted(text: &str, notes: &[String]) -> String {
+    std::iter::once(text.trim_end().to_string())
+        .chain(notes.iter().map(|n| format!("note: {n}")))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn tilde(path: &str) -> PathBuf {
     match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
@@ -294,16 +302,16 @@ impl Server {
                         .flatten(),
                 );
                 line.extend(args.overlay.map(|o| ["--overlay".into(), o]).into_iter().flatten());
-                drawing.command("render", &line).map_err(|e| e.to_string())?;
+                let ran = drawing.ran("render", &line).map_err(|e| e.to_string())?;
                 let bytes = std::fs::read(&out).map_err(|e| format!("reading {}: {e}", out.display()))?;
                 let _ = std::fs::remove_file(&out);
-                Ok(bytes)
+                Ok((bytes, ran.notes))
             })
             .await;
         match picture {
-            Ok(bytes) => CallToolResult::success(vec![
+            Ok((bytes, notes)) => CallToolResult::success(vec![
                 ContentBlock::image(base64(&bytes), "image/png"),
-                ContentBlock::text(format!("{}, frame {frame}", args.drawing)),
+                ContentBlock::text(noted(&format!("{}, frame {frame}", args.drawing), &notes)),
             ]),
             Err(e) => {
                 let _ = std::fs::remove_file(&shown);
@@ -393,9 +401,9 @@ impl Server {
             .chain(args.args)
             .collect();
         let klad = self.klad.confined(&self.config.roots);
-        match Self::off(klad, move |klad| klad.run(&line).map_err(|e| e.to_string())).await {
-            Ok(text) if text.trim().is_empty() => said("done"),
-            Ok(text) => said(text),
+        match Self::off(klad, move |klad| klad.ran(&line).map_err(|e| e.to_string())).await {
+            Ok(ran) if ran.text.trim().is_empty() => said(noted("done", &ran.notes)),
+            Ok(ran) => said(noted(&ran.text, &ran.notes)),
             Err(e) => failed(e),
         }
     }
