@@ -1,4 +1,4 @@
-_Last updated: 2026-12-07 20:15_
+_Last updated: 2026-12-09 11:30_
 
 # klad: design
 
@@ -102,6 +102,8 @@ art.klad/
 ```
 
 Committed: everything except `.cache/`. A fresh clone rebuilds the cache by replaying strokes and fills.
+
+A bundle can come from someone else, so klad reads and writes only files that stay inside it (KLA-597). `bundle::within(root, path)` takes plain names only (no `..`, no absolute path) and costs a `symlink_metadata` per part below the root; only when a part is a link does it resolve the path and require it to start with the resolved root. A file that fails is treated as missing: `doc.json` (an error), stroke files (`Bundle::cel_bytes`, which every reader of a cel uses), weights, brushes and brush pictures, pictures and fonts (`assets::find`), the history checkpoint and the start window's thumbnail. A picture that is missing or left out is drawn as nothing and named once (`assets::left_out`: a `note:` from the CLI, a message in the editor) instead of failing the frame. `make_folder`, so every `write_atomic` into an open bundle, refuses a folder that leads outside; a link as the file itself is replaced by the rename. `drawings::copy` and the opened snapshot skip links. Nothing walks the bundle.
 
 ### doc.json (format `klad/7`)
 

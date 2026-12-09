@@ -232,6 +232,9 @@ impl Bundle {
         remember(&root);
         let seen = here::fingerprint(&root);
         let path = root.join("doc.json");
+        if !within(&root, &path) {
+            bail!("{} is a link that leads outside the drawing", path.display());
+        }
         let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let raw: serde_json::Value =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -369,7 +372,7 @@ impl Bundle {
         }
         fs::read_dir(&dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter(|p| p.extension().is_some_and(|x| x == "json") && within(&self.root, p))
             .map(|path| {
                 let id = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
                 let text = fs::read_to_string(&path)?;
@@ -511,9 +514,17 @@ impl Bundle {
         self.root.join("strokes").join(layer).join(format!("{cel}.strokes"))
     }
 
+    pub fn cel_bytes(&self, layer: &str, cel: &str) -> Result<Vec<u8>> {
+        let path = self.strokes_path(layer, cel);
+        match path.exists() && within(&self.root, &path) {
+            true => fs::read(&path).with_context(|| format!("reading {}", path.display())),
+            false => Ok(Vec::new()),
+        }
+    }
+
     pub fn read_marks(&self, layer: &str, cel: &str) -> Result<Vec<Mark>> {
         let path = self.strokes_path(layer, cel);
-        if !path.exists() {
+        if !path.exists() || !within(&self.root, &path) {
             return Ok(Vec::new());
         }
         decode_cel(&fs::read(&path)?).with_context(|| format!("reading {}", path.display()))
@@ -530,7 +541,7 @@ impl Bundle {
     pub fn read_weights(&self, layer: &str) -> Result<crate::rig::Weights> {
         let path = self.weights_path(layer);
         let canvas = (self.doc.canvas.width, self.doc.canvas.height);
-        match path.is_file() {
+        match path.is_file() && within(&self.root, &path) {
             true => {
                 crate::rig::Weights::decode(&fs::read(&path)?).with_context(|| format!("reading {}", path.display()))
             }
@@ -1148,7 +1159,39 @@ pub fn opened() -> Vec<PathBuf> {
     OPENED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+pub fn within(root: &Path, path: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(root) else {
+        return false;
+    };
+    if !rest.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return false;
+    }
+    let linked = rest
+        .components()
+        .scan(root.to_path_buf(), |at, part| {
+            at.push(part);
+            Some(at.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()))
+        })
+        .any(|link| link);
+    !linked
+        || match (path.canonicalize(), root.canonicalize()) {
+            (Ok(to), Ok(root)) => to.starts_with(root),
+            _ => false,
+        }
+}
+
 pub fn make_folder(dir: &Path) -> Result<()> {
+    if let Some(root) = opened()
+        .into_iter()
+        .filter(|root| dir.starts_with(root))
+        .find(|root| !within(root, dir))
+    {
+        bail!(
+            "{} is a link that leads outside the drawing {}; klad does not write through it",
+            dir.display(),
+            root.display()
+        );
+    }
     if dir.is_dir() {
         return Ok(());
     }
@@ -2938,5 +2981,59 @@ mod tests {
         let wrong = format!("{:#}", parse_lines(r##"{"op":"canvas","wrap":"yes"}"##).unwrap_err());
         assert!(wrong.contains("true or false"), "{wrong}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drawing_reads_and_writes_only_files_that_stay_inside_it() {
+        let dir = scratch("within");
+        let root = dir.join("art.klad");
+        fs::create_dir_all(root.join("images")).unwrap();
+        fs::create_dir_all(dir.join("outside")).unwrap();
+        fs::write(dir.join("outside/x.png"), b"x").unwrap();
+        fs::write(root.join("images/own.png"), b"own").unwrap();
+        let link = |to: &Path, at: &str| std::os::unix::fs::symlink(to, root.join(at)).unwrap();
+        link(&dir.join("outside/x.png"), "images/out.png");
+        link(&root.join("images/own.png"), "images/alias.png");
+        link(&dir.join("outside"), "fonts");
+        let inside = |rel: &str| within(&root, &root.join(rel));
+        assert!(inside("images/own.png"));
+        assert!(inside("images/not-yet.png"), "a file not made yet");
+        assert!(inside("images/alias.png"), "a link that stays inside");
+        assert!(!inside("images/out.png"), "a link that leads out");
+        assert!(!inside("fonts/x.png"), "a folder that links out");
+        assert!(!inside("../outside/x.png"));
+        assert!(!within(&root, &dir.join("outside/x.png")));
+        std::os::unix::fs::symlink(&root, dir.join("door.klad")).unwrap();
+        assert!(
+            within(&dir.join("door.klad"), &dir.join("door.klad/images/own.png")),
+            "a drawing opened through a link"
+        );
+
+        let drawing = dir.join("mine.klad");
+        let mut doc = Document::new(64, 64);
+        doc.layers.push(Layer::paint("l1", "ink", "c1"));
+        doc.next_id = 10;
+        let bundle = Bundle::create(&drawing, doc).unwrap();
+        bundle.write_marks("l1", "c1", &[]).unwrap();
+        let theirs = fs::read(bundle.strokes_path("l1", "c1")).unwrap();
+        fs::create_dir_all(dir.join("outside/dump")).unwrap();
+        fs::write(dir.join("outside/dump/c1.strokes"), &theirs).unwrap();
+        fs::remove_dir_all(drawing.join("strokes/l1")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside/dump"), drawing.join("strokes/l1")).unwrap();
+        assert!(
+            bundle.cel_bytes("l1", "c1").unwrap().is_empty(),
+            "a cel that links out reads as empty"
+        );
+        assert!(bundle.read_marks("l1", "c1").unwrap().is_empty());
+        let refused = bundle.write_marks("l1", "c1", &[]).unwrap_err().to_string();
+        assert!(refused.contains("leads outside the drawing"), "{refused}");
+        assert_eq!(
+            fs::read_dir(dir.join("outside/dump")).unwrap().count(),
+            1,
+            "nothing new lands outside"
+        );
+        assert_eq!(fs::read(dir.join("outside/dump/c1.strokes")).unwrap(), theirs);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

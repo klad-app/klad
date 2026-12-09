@@ -58,9 +58,11 @@ pub fn copy(from: &Path, to: &Path) -> Result<PathBuf> {
             .filter(|e| e.file_name() != CACHE)
             .try_for_each(|entry| {
                 let target = to.join(entry.file_name());
-                match entry.file_type()?.is_dir() {
-                    true => copy_tree(&entry.path(), &target).map(|_| ()),
-                    false => fs::copy(entry.path(), &target).map(|_| ()).map_err(Into::into),
+                let kind = entry.file_type()?;
+                match (kind.is_dir(), kind.is_symlink()) {
+                    (_, true) => Ok(()),
+                    (true, false) => copy_tree(&entry.path(), &target).map(|_| ()),
+                    (false, false) => fs::copy(entry.path(), &target).map(|_| ()).map_err(Into::into),
                 }
             })
     })();
@@ -233,10 +235,10 @@ fn drawing_files(root: &Path) -> Vec<PathBuf> {
             if rel.as_os_str() == CACHE || rel.as_os_str() == "doc.json" {
                 return;
             }
-            match e.file_type().map(|t| t.is_dir()) {
-                Ok(true) => walk(base, &path, out),
-                Ok(false) => out.push(rel),
-                Err(_) => {}
+            match e.file_type().map(|t| (t.is_dir(), t.is_symlink())) {
+                Ok((_, true)) | Err(_) => {}
+                Ok((true, false)) => walk(base, &path, out),
+                Ok((false, false)) => out.push(rel),
             }
         });
     }

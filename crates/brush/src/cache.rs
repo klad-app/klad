@@ -73,7 +73,7 @@ impl CelCache {
     }
 
     pub fn holds(&self, bundle: &Bundle, layer: &str, cel: &str) -> bool {
-        let bytes = fs::read(bundle.strokes_path(layer, cel)).unwrap_or_default();
+        let bytes = bundle.cel_bytes(layer, cel).unwrap_or_default();
         self.holds_key(cel, self.key(&bytes))
     }
 
@@ -121,8 +121,7 @@ impl CelCache {
     }
 
     pub fn load(&self, bundle: &Bundle, brushes: &BrushSet, layer: &str, cel: &str, want: bool) -> Result<CelLoad> {
-        let path = bundle.strokes_path(layer, cel);
-        let bytes = if path.exists() { fs::read(&path)? } else { Vec::new() };
+        let bytes = bundle.cel_bytes(layer, cel)?;
         let key = self.key(&bytes);
         let file_hash = fnv(FNV_OFFSET, &bytes);
         let marks = || -> Result<Vec<Mark>> {
@@ -208,8 +207,7 @@ impl CelCache {
     }
 
     pub fn strokes(&self, bundle: &Bundle, layer: &str, cel: &str) -> Result<Option<(CelReplay, u64)>> {
-        let path = bundle.strokes_path(layer, cel);
-        let bytes = if path.exists() { fs::read(&path)? } else { Vec::new() };
+        let bytes = bundle.cel_bytes(layer, cel)?;
         let Ok((key, (keys, footprints))) = self.record(cel) else {
             return Ok(None);
         };

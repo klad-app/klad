@@ -316,14 +316,18 @@ fn draw_content(canvas: &Canvas, node: &Node) -> Result<()> {
         Shape::Group { children } => draw_nodes(canvas, children),
         Shape::Rays(rays) => draw_rays(canvas, node, rays),
         Shape::Image(p) => {
-            let image = crate::assets::image(&p.src)?;
-            canvas.draw_image_rect_with_sampling_options(
-                &image,
-                None,
-                Rect::from_xywh(p.x, p.y, p.w, p.h),
-                SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear),
-                &skia_safe::Paint::default(),
-            );
+            match crate::assets::image(&p.src) {
+                Ok(image) => {
+                    canvas.draw_image_rect_with_sampling_options(
+                        &image,
+                        None,
+                        Rect::from_xywh(p.x, p.y, p.w, p.h),
+                        SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear),
+                        &skia_safe::Paint::default(),
+                    );
+                }
+                Err(e) => crate::assets::leave_out(format!("{e:#}")),
+            }
             Ok(())
         }
         shape if shape.generates() => instances(shape).iter().try_for_each(|m| {

@@ -4676,3 +4676,149 @@ fn a_pixel_mark_squashes_and_grows_by_any_amount() {
     assert_eq!(bounds(), "72 4,6", "then 12 by 6");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn files_in_a_drawing_that_are_links_leading_out_of_it_are_left_out() {
+    let dir = std::env::temp_dir().join(format!("draw-binary-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("outside/dump")).unwrap();
+    let klad = |args: &[&str], roots: Option<&std::path::Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_klad"));
+        if let Some(roots) = roots {
+            command.env("KLAD_ROOTS", roots);
+        }
+        let out = command.args(args).output().unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), said)
+    };
+    let ok = |args: &[&str]| {
+        let (done, said) = klad(args, None);
+        assert!(done, "klad {args:?}: {said}");
+    };
+    let at = |name: &str| dir.join(name).display().to_string();
+    let rendered = |drawing: &str, roots: Option<&std::path::Path>| {
+        let out = at("middle.png");
+        let (done, said) = klad(&["render", drawing, "-o", &out], roots);
+        assert!(done, "{said}");
+        let rgba = klad_render::assets::decode(&std::fs::read(&out).unwrap()).unwrap();
+        let i = ((rgba.height / 2 * rgba.width + rgba.width / 2) * 4) as usize;
+        ([rgba.pixels[i], rgba.pixels[i + 1], rgba.pixels[i + 2]], said)
+    };
+    let middle = |drawing: &str| rendered(drawing, None).0;
+    [("blue", "#0000ff"), ("outside/red", "#ff0000")]
+        .iter()
+        .for_each(|(name, colour)| {
+            let drawing = at(&format!("{name}.klad"));
+            ok(&[
+                "new",
+                &drawing,
+                "--width",
+                "32",
+                "--height",
+                "32",
+                "--background",
+                colour,
+            ]);
+            ok(&["render", &drawing, "-o", &at(&format!("{name}.png"))]);
+        });
+
+    let art = at("art.klad");
+    ok(&[
+        "new",
+        &art,
+        "--width",
+        "32",
+        "--height",
+        "32",
+        "--background",
+        "#ffffff",
+    ]);
+    ok(&["import", &at("blue.png"), "--into", &art]);
+    assert_eq!(middle(&art), [0, 0, 255], "the picture inside the drawing shows");
+    let images = dir.join("art.klad/images");
+    let picture = std::fs::read_dir(&images).unwrap().flatten().next().unwrap().path();
+    std::fs::remove_file(&picture).unwrap();
+    std::os::unix::fs::symlink(dir.join("outside/red.png"), &picture).unwrap();
+    [None, Some(dir.as_path())].iter().for_each(|roots| {
+        let (colour, said) = rendered(&art, *roots);
+        assert_eq!(
+            colour,
+            [255, 255, 255],
+            "a picture that links outside is left out ({roots:?})"
+        );
+        assert!(
+            said.contains("note: the picture") && said.contains("leads outside the drawing, so klad leaves it out"),
+            "and klad says so: {said}"
+        );
+    });
+
+    let theirs = at("outside/theirs.klad");
+    ok(&["new", &theirs, "--width", "32", "--height", "32"]);
+    ok(&[
+        "stroke",
+        &theirs,
+        "l1",
+        "--size",
+        "40",
+        "--color",
+        "#ff0000",
+        "--path",
+        "M0 16 L32 16",
+    ]);
+    let mine = at("mine.klad");
+    ok(&[
+        "new",
+        &mine,
+        "--width",
+        "32",
+        "--height",
+        "32",
+        "--background",
+        "#ffffff",
+    ]);
+    let cel = dir.join("mine.klad/strokes/l1/c1.strokes");
+    std::fs::create_dir_all(cel.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&cel);
+    std::os::unix::fs::symlink(dir.join("outside/theirs.klad/strokes/l1/c1.strokes"), &cel).unwrap();
+    assert_eq!(
+        middle(&mine),
+        [255, 255, 255],
+        "strokes that link to another drawing are left out"
+    );
+
+    std::fs::remove_dir_all(dir.join("mine.klad/strokes/l1")).unwrap();
+    std::os::unix::fs::symlink(dir.join("outside/dump"), dir.join("mine.klad/strokes/l1")).unwrap();
+    let (done, said) = klad(
+        &[
+            "stroke",
+            &mine,
+            "l1",
+            "--size",
+            "8",
+            "--color",
+            "#00ff00",
+            "--path",
+            "M0 4 L32 4",
+        ],
+        None,
+    );
+    assert!(!done && said.contains("leads outside the drawing"), "{said}");
+    assert_eq!(
+        std::fs::read_dir(dir.join("outside/dump")).unwrap().count(),
+        0,
+        "nothing is written through a folder that links outside"
+    );
+
+    std::os::unix::fs::symlink(dir.join("outside/red.png"), dir.join("mine.klad/cover.png")).unwrap();
+    ok(&["save-as", &mine, &at("copy.klad")]);
+    assert!(
+        !dir.join("copy.klad/cover.png").exists() && !dir.join("copy.klad/strokes/l1").exists(),
+        "a copy leaves the links out"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

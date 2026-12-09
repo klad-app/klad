@@ -12,6 +12,18 @@ pub const FONTS: &str = "fonts";
 static ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static PICTURES: Mutex<BTreeMap<String, Image>> = Mutex::new(BTreeMap::new());
 static TYPEFACES: Mutex<BTreeMap<String, Arc<Vec<u8>>>> = Mutex::new(BTreeMap::new());
+static LEFT_OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn leave_out(why: String) {
+    let mut left = LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    if !left.contains(&why) {
+        left.push(why);
+    }
+}
+
+pub fn left_out() -> Vec<String> {
+    LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 pub fn add_root(root: &Path) {
     let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -21,12 +33,37 @@ pub fn add_root(root: &Path) {
 }
 
 fn find(folder: &str, name: &str) -> Option<PathBuf> {
+    let mut parts = Path::new(name).components();
+    if !matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return None;
+    }
     let added = ROOTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     added
         .into_iter()
         .chain(klad_core::bundle::opened())
-        .map(|root| root.join(folder).join(name))
-        .find(|p| p.exists())
+        .map(|root| {
+            let path = root.join(folder).join(name);
+            (root, path)
+        })
+        .find(|(root, p)| p.exists() && klad_core::bundle::within(root, p))
+        .map(|(_, p)| p)
+}
+
+fn missing(folder: &str, name: &str, what: &str, otherwise: &str) -> anyhow::Error {
+    let outside = ROOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .into_iter()
+        .chain(klad_core::bundle::opened())
+        .any(|root| root.join(folder).join(name).exists());
+    match outside {
+        true => anyhow!("the {what} {name} leads outside the drawing, so klad leaves it out"),
+        false => anyhow!("the {what} {name} {otherwise}"),
+    }
 }
 
 pub struct Rgba {
@@ -131,7 +168,8 @@ pub fn image(src: &str) -> Result<Image> {
     if let Some(found) = PICTURES.lock().unwrap_or_else(|e| e.into_inner()).get(src) {
         return Ok(found.clone());
     }
-    let path = find(IMAGES, src).ok_or_else(|| anyhow!("the picture {src} is not in the bundle's images folder"))?;
+    let path =
+        find(IMAGES, src).ok_or_else(|| missing(IMAGES, src, "picture", "is not in the bundle's images folder"))?;
     let rgba = decode(&std::fs::read(&path)?).with_context(|| format!("picture {src}"))?;
     let info = ImageInfo::new(
         (rgba.width as i32, rgba.height as i32),
@@ -153,8 +191,14 @@ pub fn font(name: &str) -> Result<Arc<Vec<u8>>> {
     if let Some(found) = TYPEFACES.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Ok(found.clone());
     }
-    let path = find(FONTS, name)
-        .ok_or_else(|| anyhow!("the font {name} is not in the bundle's fonts folder; add it with klad font"))?;
+    let path = find(FONTS, name).ok_or_else(|| {
+        missing(
+            FONTS,
+            name,
+            "font",
+            "is not in the bundle's fonts folder; add it with klad font",
+        )
+    })?;
     let bytes = Arc::new(std::fs::read(&path)?);
     crate::text::parse(&bytes).map_err(|e| anyhow!("the font {name} cannot be read: {e}"))?;
     TYPEFACES

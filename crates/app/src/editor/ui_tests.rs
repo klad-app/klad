@@ -10471,3 +10471,67 @@ fn v_s_and_a_say_when_the_layer_in_hand_is_locked_or_hidden_and_change_nothing()
             let _ = std::fs::remove_dir_all(&path);
         });
 }
+
+#[cfg(unix)]
+#[test]
+fn a_picture_that_links_out_of_the_drawing_shows_as_missing_and_the_editor_says_so() {
+    let dir = std::env::temp_dir().join(format!("draw-ui-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let red = klad_render::assets::encode_png(&klad_render::assets::Rgba {
+        width: 8,
+        height: 8,
+        pixels: [255u8, 0, 0, 255].repeat(64),
+    })
+    .unwrap();
+    std::fs::write(dir.join("red.png"), &red).unwrap();
+    let shown = |name: &str| {
+        let path = dir.join(format!("{name}.klad"));
+        let mut doc = Document::new(64, 64);
+        doc.layers.push(Layer::paint("l1", "ink", "c1"));
+        doc.next_id = 10;
+        let mut bundle = Bundle::create(&path, doc).unwrap();
+        let file = path.join("images").join(format!("{name}.png"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &red).unwrap();
+        bundle
+            .apply(&parse_lines(r#"{"op":"add","layer":{"kind":"vector","name":"pictures"},"index":0}"#).unwrap())
+            .unwrap();
+        let layer = bundle.doc.find_layer("pictures").unwrap().id.clone();
+        bundle
+            .apply(
+                &parse_lines(&format!(
+                    r#"{{"op":"add","node":{{"type":"image","src":"{name}.png","x":0,"y":0,"w":64,"h":64}},"in":"{layer}","frame":0}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        match name {
+            "gone" => std::fs::remove_file(&file).unwrap(),
+            "linked" => {
+                std::fs::remove_file(&file).unwrap();
+                std::os::unix::fs::symlink(dir.join("red.png"), &file).unwrap();
+            }
+            _ => {}
+        }
+        let mut h = harness(editor(&path), vec2(900.0, 700.0));
+        ready(&mut h);
+        h.run_steps(2);
+        let said: Vec<String> = h.state().messages.log().map(|m| m.text.clone()).collect();
+        (super::testkit::picture(h.state()), said)
+    };
+    let (real, _) = shown("real");
+    let (gone, _) = shown("gone");
+    let (linked, said) = shown("linked");
+    assert_ne!(real, gone, "a red picture shows");
+    assert_eq!(
+        linked, gone,
+        "a picture that links out of the drawing shows as a missing one"
+    );
+    assert!(
+        said.iter()
+            .any(|m| m.contains("linked.png leads outside the drawing, so klad leaves it out")),
+        "and the editor says why: {said:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
