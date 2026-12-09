@@ -27,7 +27,7 @@ fn main() -> klad_client::Result<()> {
 }
 ```
 
-Any other command runs through `Drawing::command` (text) or `Drawing::json` (for commands with `--json`), and `Klad::run` for those that take no drawing.
+Any other command runs through `Drawing::command` (text) or `Drawing::json` (for commands with `--json`), and `Klad::run` for those that take no drawing. `Drawing::ran` and `Klad::ran` also give the notes klad printed beside the text, such as a picture it left out of a render because it is missing or leads outside the drawing.
 
 `Klad::confined` keeps a `Klad` to some folders, for running commands someone else chose, such as an agent: every command then starts in the first folder and refuses any path outside them (it sets `KLAD_ROOTS`).
 

@@ -96,7 +96,7 @@ fn write_entry(bundle: &Bundle, stack: Stack, entry: &Entry, patch: &Patch) -> R
     )?;
     entry.files.iter().try_for_each(|rel| {
         let source = bundle.root.join(rel);
-        if source.exists() {
+        if source.exists() && crate::bundle::within(&bundle.root, &source) {
             let packed = zstd::encode_all(&fs::read(&source)?[..], 3)?;
             write_atomic(&dir.join("files").join(rel), &packed)?;
         }

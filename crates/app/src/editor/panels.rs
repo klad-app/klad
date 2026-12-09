@@ -134,6 +134,7 @@ impl Editor {
             self.field_had_focus || self.palette.is_some() || self.windows.settings || self.capturing.is_some();
         self.check(|e| e.sync());
         self.tend_jobs();
+        self.tell_left_out();
         self.follow_pixel_check();
         self.check(|e| e.tab_keys());
         let window = ctx.content_rect().size();
@@ -266,6 +267,25 @@ impl Editor {
             Ok(_) => self.say(Tone::Info, format!("{name}...")),
             Err(e) => self.error(format!("could not start {name}: {e}")),
         }
+    }
+
+    fn tell_left_out(&mut self) {
+        let leavings = klad_render::assets::leavings();
+        if leavings == self.leavings {
+            return;
+        }
+        self.leavings = leavings;
+        let new: Vec<String> = self
+            .scene
+            .bundle
+            .doc
+            .pictures()
+            .iter()
+            .filter_map(|src| klad_render::assets::image(src).err())
+            .map(|e| format!("{e:#}"))
+            .filter(|why| self.left_out.insert(why.clone()))
+            .collect();
+        new.into_iter().for_each(|why| self.say(Tone::Info, why));
     }
 
     fn say_job(&mut self, tone: Tone, text: String) {

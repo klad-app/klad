@@ -66,7 +66,7 @@ pub fn load(bundle: &Bundle) -> Result<Pictures> {
     let mut files: Vec<std::path::PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "png"))
+        .filter(|p| p.extension().is_some_and(|e| e == "png") && klad_core::bundle::within(&bundle.root, p))
         .collect();
     files.sort();
     files

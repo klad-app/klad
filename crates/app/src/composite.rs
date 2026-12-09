@@ -257,7 +257,7 @@ impl PlanesAsk {
         let keys: Vec<u64> = self
             .cels
             .par_iter()
-            .map(|(l, c)| cache.key(&fs::read(bundle.strokes_path(l, c)).unwrap_or_default()))
+            .map(|(l, c)| cache.key(&bundle.cel_bytes(l, c).unwrap_or_default()))
             .collect();
         planes::key(self.base, &keys)
     }
@@ -2072,7 +2072,7 @@ impl Scene {
         {
             return *hash;
         }
-        let bytes = fs::read(&path).unwrap_or_default();
+        let bytes = self.bundle.cel_bytes(layer, cel).unwrap_or_default();
         let hash = fnv(FNV_OFFSET, &bytes);
         if let Some(now) = now {
             self.hashes.insert(cel.to_string(), (now, hash));
@@ -2337,7 +2337,7 @@ impl Scene {
             .filter(|c| match drawings.get(*c) {
                 None => true,
                 Some((layer, Kind::Paint)) => {
-                    let bytes = fs::read(self.bundle.strokes_path(layer, c)).unwrap_or_default();
+                    let bytes = self.bundle.cel_bytes(layer, c).unwrap_or_default();
                     self.cels.get(*c).is_none_or(|d| d.file_hash != fnv(FNV_OFFSET, &bytes))
                 }
                 Some(_) if current.contains(*c) => false,
@@ -2572,7 +2572,7 @@ impl Scene {
 
     fn sync_paint(&mut self, layer: &str, cel: &str, brushes: &BrushSet, dirty: &mut BTreeSet<usize>) -> Result<()> {
         let (w, h) = self.size();
-        let bytes = fs::read(self.bundle.strokes_path(layer, cel)).unwrap_or_default();
+        let bytes = self.bundle.cel_bytes(layer, cel).unwrap_or_default();
         let hash = fnv(FNV_OFFSET, &bytes);
         if let Some(data) = self.cels.get_mut(cel)
             && data.file_hash == hash

@@ -142,9 +142,13 @@ impl Library {
         }
         std::fs::create_dir_all(self.images()).with_context(|| format!("making {}", self.dir.display()))?;
         def.images().iter().try_for_each(|name| {
-            match std::fs::read(bundle.root.join("brushes").join(IMAGES).join(format!("{name}.png"))) {
-                Ok(bytes) => write_atomic(&self.images().join(format!("{name}.png")), &bytes),
-                Err(_) => Ok(()),
+            let from = bundle.root.join("brushes").join(IMAGES).join(format!("{name}.png"));
+            match klad_core::bundle::within(&bundle.root, &from)
+                .then(|| std::fs::read(&from).ok())
+                .flatten()
+            {
+                Some(bytes) => write_atomic(&self.images().join(format!("{name}.png")), &bytes),
+                None => Ok(()),
             }
         })?;
         write_atomic(&self.file(id), def.to_json()?.as_bytes())?;

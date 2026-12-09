@@ -50,6 +50,12 @@ const NONE: [&str; 0] = [];
 
 pub const ROOTS: &str = "KLAD_ROOTS";
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ran {
+    pub text: String,
+    pub notes: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Klad {
     program: PathBuf,
@@ -100,6 +106,14 @@ impl Klad {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.ran(args).map(|r| r.text)
+    }
+
+    pub fn ran<I, S>(&self, args: I) -> Result<Ran>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         self.exec(args, None)
     }
 
@@ -109,7 +123,7 @@ impl Klad {
         S: AsRef<OsStr>,
     {
         let args = owned(args);
-        let text = self.exec(&args, None)?;
+        let text = self.exec(&args, None)?.text;
         serde_json::from_str(&text).map_err(|source| Error::Json {
             command: self.describe(&args),
             source,
@@ -123,7 +137,7 @@ impl Klad {
         }
     }
 
-    fn exec<I, S>(&self, args: I, input: Option<&[u8]>) -> Result<String>
+    fn exec<I, S>(&self, args: I, input: Option<&[u8]>) -> Result<Ran>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -168,7 +182,14 @@ impl Klad {
             });
         }
         written.map_err(io)?;
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(Ran {
+            text: String::from_utf8_lossy(&out.stdout).into_owned(),
+            notes: String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .filter_map(|line| line.strip_prefix("note: "))
+                .map(str::to_string)
+                .collect(),
+        })
     }
 
     fn describe(&self, args: &[OsString]) -> String {
@@ -206,6 +227,14 @@ impl Drawing {
         self.klad.run(self.args(name, args))
     }
 
+    pub fn ran<I, S>(&self, name: &str, args: I) -> Result<Ran>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.klad.ran(self.args(name, args))
+    }
+
     pub fn json<I, S>(&self, name: &str, args: I) -> Result<Value>
     where
         I: IntoIterator<Item = S>,
@@ -219,7 +248,7 @@ impl Drawing {
         I: IntoIterator<Item = Value>,
     {
         let lines: String = ops.into_iter().map(|op| format!("{op}\n")).collect();
-        let out = self.klad.exec(self.args("apply", NONE), Some(lines.as_bytes()))?;
+        let out = self.klad.exec(self.args("apply", NONE), Some(lines.as_bytes()))?.text;
         Ok(out.lines().map(str::to_string).collect())
     }
 

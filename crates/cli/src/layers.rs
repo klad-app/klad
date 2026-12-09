@@ -8,7 +8,6 @@ use klad_core::stroke::decode_cel;
 use klad_render::{Rasters, rasterize_nodes, rasterize_nodes_at};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::fs;
 
 pub struct Loaded {
     pub rasters: Rasters,
@@ -183,8 +182,7 @@ pub fn load_at(bundle: &Bundle, frame: u32, brushes: &BrushSet, detail: f32) -> 
 }
 
 fn replay_at(bundle: &Bundle, brushes: &BrushSet, layer: &str, cel: &str, detail: f32) -> Result<Raster> {
-    let path = bundle.strokes_path(layer, cel);
-    let bytes = if path.exists() { fs::read(&path)? } else { Vec::new() };
+    let bytes = bundle.cel_bytes(layer, cel)?;
     let mut marks = match bytes.is_empty() {
         true => Vec::new(),
         false => decode_cel(&bytes).with_context(|| format!("cel {cel}"))?,
@@ -248,8 +246,7 @@ fn load_cel(bundle: &Bundle, brushes: &BrushSet, layer: &str, cel: &str, use_cac
         true => cache.load(bundle, brushes, layer, cel, false)?,
         false => {
             let (width, height) = (bundle.doc.canvas.width, bundle.doc.canvas.height);
-            let path = bundle.strokes_path(layer, cel);
-            let bytes = if path.exists() { fs::read(&path)? } else { Vec::new() };
+            let bytes = bundle.cel_bytes(layer, cel)?;
             let marks = match bytes.is_empty() {
                 true => Vec::new(),
                 false => decode_cel(&bytes).with_context(|| format!("cel {cel}"))?,
@@ -289,6 +286,7 @@ mod tests {
     use klad_core::doc::{Document, Layer};
     use klad_core::ops::{Op, StrokeSpec};
     use klad_core::stroke::Stroke;
+    use std::fs;
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("draw-layers-{name}-{}", std::process::id()));

@@ -981,7 +981,9 @@ fn thumbnail(bundle: &Path, png: &Path) -> Option<egui::ColorImage> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let png = png.to_path_buf();
     let kept = !png.starts_with(bundle) && png.is_file();
-    let fresh = kept || matches!((modified(&png), modified(&bundle.join("doc.json"))), (Some(t), Some(d)) if t >= d);
+    let own = |png: &Path| kept || klad_core::bundle::within(bundle, png);
+    let fresh = own(&png)
+        && (kept || matches!((modified(&png), modified(&bundle.join("doc.json"))), (Some(t), Some(d)) if t >= d));
     if !fresh {
         let _turn = ONE_AT_A_TIME.lock().ok()?;
         let doc: serde_json::Value =
@@ -1004,7 +1006,7 @@ fn thumbnail(bundle: &Path, png: &Path) -> Option<egui::ColorImage> {
             return None;
         }
     }
-    decode(&std::fs::read(&png).ok()?).ok()
+    own(&png).then(|| decode(&std::fs::read(&png).ok()?).ok()).flatten()
 }
 
 fn decode(bytes: &[u8]) -> Result<egui::ColorImage> {

@@ -3509,7 +3509,11 @@ fn main() {
             eprintln!("error: {}", bug(info))
         })),
     }
-    if let Err(e) = run() {
+    let done = run();
+    klad_render::assets::left_out()
+        .iter()
+        .for_each(|why| eprintln!("note: {why}"));
+    if let Err(e) = done {
         match traced {
             true => eprintln!("error: {e:?}"),
             false => eprintln!("error: {e:#}"),
