@@ -389,7 +389,10 @@ fn an_agent_is_told_when_a_picture_is_left_out_of_what_it_sees() {
         .filter_map(|c| c["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(!failed && seen[0]["type"] == "image", "the rest of the drawing shows: {said}");
+    assert!(
+        !failed && seen[0]["type"] == "image",
+        "the rest of the drawing shows: {said}"
+    );
     assert!(
         said.contains("note: the picture gone.png is not in the bundle's images folder"),
         "look says which picture it left out: {said}"
