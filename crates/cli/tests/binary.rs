@@ -4832,3 +4832,51 @@ fn files_in_a_drawing_that_are_links_leading_out_of_it_are_left_out() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_stroke_on_a_string_gives_the_samples_the_editors_recorder_gives() {
+    let dir = std::env::temp_dir().join(format!("draw-binary-string-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let art = dir.join("art.klad");
+    let klad = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_klad")).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let drawing = art.display().to_string();
+    klad(&["new", &drawing, "--width", "300", "--height", "200"]);
+    let points: Vec<[f32; 3]> = (0..=60)
+        .map(|i| [20.0 + i as f32 * 4.0, 100.0 + if i % 2 == 0 { 5.0 } else { -5.0 }, 0.5])
+        .collect();
+    let listed = points
+        .iter()
+        .map(|[x, y, p]| format!("{x},{y},{p}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    klad(&["stroke", &drawing, "l1", "--points", &listed, "--string", "12"]);
+    let bundle = klad_core::bundle::Bundle::open(&art).unwrap();
+    let cel = bundle.doc.find_layer("l1").unwrap().cels()[0].id.clone();
+    let drawn = bundle.read_strokes("l1", &cel).unwrap().pop().unwrap().samples;
+    let mut recorder =
+        klad_brush::Recorder::new(klad_brush::PressureCurve::default(), 0.0, 0.0).with_string(12.0, true);
+    let mut recorded: Vec<klad_core::stroke::Sample> = points
+        .iter()
+        .enumerate()
+        .filter_map(|(k, [x, y, p])| {
+            recorder.push(klad_brush::Raw {
+                x: *x,
+                y: *y,
+                pressure: *p,
+                tilt: (0.0, 0.0),
+                dt_ms: if k == 0 { 0.0 } else { 5.0 },
+            })
+        })
+        .collect();
+    recorded.extend(recorder.finish());
+    assert_eq!(
+        drawn, recorded,
+        "the same points on the same string give the same samples"
+    );
+    assert!(drawn.len() < points.len(), "the wobble inside the string is gone");
+    let _ = std::fs::remove_dir_all(&dir);
+}

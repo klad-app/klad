@@ -1339,6 +1339,12 @@ enum Command {
             help = "On a normal layer: the direction the stroke paints instead of a colour, x,y (how far the surface leans right and down, -1 to 1) or a name: out (facing out, which flattens), n, ne, e, se, s, sw, w, nw, n-steep and the like"
         )]
         normal: Option<String>,
+        #[arg(
+            long,
+            value_name = "PX",
+            help = "A pulled string this many px long: the brush hangs behind the points and moves only when the string is taut, so wobbles inside it leave a smooth line; the stroke ends at the last point. The same as the string in the editor's brush options, in canvas px"
+        )]
+        string: Option<f32>,
         #[command(flatten)]
         flags: EditFlags,
     },
@@ -4754,6 +4760,7 @@ fn run() -> Result<()> {
             part,
             second,
             normal,
+            string,
             flags,
         } => {
             let (line, points) = match follow {
@@ -4803,6 +4810,7 @@ fn run() -> Result<()> {
                 part,
                 second,
                 normal,
+                string,
             };
             agent::edit(&bundle, &[Op::Stroke(spec)], &output(&flags, frame))?;
         }

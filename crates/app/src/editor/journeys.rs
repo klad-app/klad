@@ -4410,7 +4410,7 @@ fn someone_paints_fast_with_brushes_sizes_and_opacity() {
     );
 
     j.act("open the brush's more menu and give it a taper at the start");
-    let opened = j.press_hinted("hardness, feather, pressure curve, taper, stabiliser and smoothing");
+    let opened = j.press_hinted("hardness, feather, pressure curve, taper, stabiliser, string and smoothing");
     j.look("more");
     j.click_inside("taper in px", 0.5, 0.5);
     j.key(Key::Escape);

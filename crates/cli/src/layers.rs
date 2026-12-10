@@ -335,9 +335,10 @@ mod tests {
                 tilt: (0.3, -0.2),
                 dt_ms: if i == 0 { 0.0 } else { 4.5 },
             };
-            let sample = recorder.push(raw);
-            live.push(&sample, &mut buffer);
-            stroke.samples.push(sample);
+            if let Some(sample) = recorder.push(raw) {
+                live.push(&sample, &mut buffer);
+                stroke.samples.push(sample);
+            }
         });
         let tail = recorder.finish();
         tail.iter().for_each(|s| live.push(s, &mut buffer));
@@ -382,6 +383,7 @@ mod tests {
                 part: None,
                 second: None,
                 normal: None,
+                string: None,
             })
         };
         let mut ops = vec![spec(None), spec(Some([0.0, 0.0])), spec(Some([12.0, 30.0]))];

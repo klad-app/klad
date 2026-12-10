@@ -1,4 +1,4 @@
-_Last updated: 2026-12-09 12:35_
+_Last updated: 2026-12-09 13:30_
 
 # klad: design
 
@@ -272,6 +272,7 @@ Pen samples are quantised the moment they arrive, and the brush draws from the q
 
 1. **The pen's calibration curve**: lightest and heaviest raw pressure and a gamma, kept per pen device in the user's settings (`~/Library/Application Support/klad/settings.json`, `$KLAD_SETTINGS` overrides). A touching pen never records below one pressure step, so 0 keeps meaning "no reading".
 2. **The brush's pressure smoothing**: an exponential average with a time constant in ms.
+0. **The string** (KLA-564), before the rest when the brush has one: the brush point hangs a string's length behind the pen and moves only when the string is pulled taut (`klad_core::stroke::Lazy`, which `Recorder::with_string`, the pixel pencil and `StrokeSpec::build` all use, so `klad stroke --string` gives the editor's samples). A move inside the string gives no sample; its time goes to the next one. At pen up the line ends at the brush; finish at the pointer (off by default, the editor's setting) adds the pen's own position. The length is in screen px, divided by the zoom when the stroke starts, and kept per brush id in klad's settings (`brushStrings`, `stringFinish`, with `pixel pencil` for the pencil), not in the brush JSON, which refuses unknown fields: 1.0.2 still opens every drawing.
 3. **The brush's stabiliser**: the position is the average of the raw positions of the last N ms. At pen up the window drains, so the line catches up to where the pen lifted.
 
 Stored pressure is therefore device independent and replays need none of these settings. Mouse and trackpad samples that carry no pressure (a tap-drag) record 1; a stroke whose pressure is 0 on every sample draws as if pressure were 1.

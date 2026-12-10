@@ -763,9 +763,12 @@ pub(crate) enum PixelShape {
     Line,
 }
 
+const PIXEL_PENCIL: &str = "pixel pencil";
+
 struct PixelLive {
     run: Vec<klad_core::pixel::Cell>,
     erase: bool,
+    string: Option<klad_core::stroke::Lazy>,
 }
 
 struct Live {
@@ -3823,15 +3826,36 @@ impl Editor {
                         None => vec![at],
                     };
                     let erase = e.eraser || self.brush == "eraser";
-                    self.pixel_live = Some(PixelLive { run, erase });
+                    let string = (self.string_px() > 0.0).then(|| {
+                        let mut string = klad_core::stroke::Lazy::new(self.string_on_canvas());
+                        string.pull(c.x, c.y, 0.0);
+                        string
+                    });
+                    self.pixel_live = Some(PixelLive { run, erase, string });
                 }
             }
-            (Tool::Brush, Phase::Move) if self.pixel_live.is_some() => {
+            (Tool::Brush, Phase::Move | Phase::Up) if self.pixel_live.is_some() => {
+                let finish = e.phase == Phase::Up && self.settings.string_finish;
                 if let Some(live) = self.pixel_live.as_mut() {
-                    klad_core::pixel::extend(&mut live.run, klad_core::pixel::cell_at(c.x, c.y));
+                    let to = match live.string.as_mut() {
+                        None => (e.phase == Phase::Move).then_some([c.x, c.y]),
+                        Some(string) => {
+                            let pulled = string.pull(c.x, c.y, 0.0);
+                            match finish {
+                                true => string.finish().or(pulled),
+                                false => pulled,
+                            }
+                            .map(|(at, _)| at)
+                        }
+                    };
+                    if let Some([x, y]) = to {
+                        klad_core::pixel::extend(&mut live.run, klad_core::pixel::cell_at(x, y));
+                    }
+                }
+                if e.phase == Phase::Up {
+                    self.finish_pixels()?;
                 }
             }
-            (Tool::Brush, Phase::Up) if self.pixel_live.is_some() => self.finish_pixels()?,
             (Tool::Fill, Phase::Down) => {
                 if self.scene.can_paint() {
                     self.lasso = Some(Lasso {
@@ -3895,10 +3919,10 @@ impl Editor {
             (Tool::Brush, Phase::Move) => {
                 if let Some(live) = self.live.as_mut() {
                     let dt = e.at.duration_since(live.last_at).as_secs_f32() * 1000.0;
-                    let sample = live.recorder.push(raw_of(&e, c, dt));
-                    let ready = match live.follow.as_mut() {
-                        Some(follow) => follow.take(sample),
-                        None => vec![sample],
+                    let ready = match (live.recorder.push(raw_of(&e, c, dt)), live.follow.as_mut()) {
+                        (None, _) => Vec::new(),
+                        (Some(sample), Some(follow)) => follow.take(sample),
+                        (Some(sample), None) => vec![sample],
                     };
                     ready.into_iter().for_each(|sample| {
                         live.painter
@@ -4015,6 +4039,21 @@ impl Editor {
         }
     }
 
+    pub(super) fn string_key(&self) -> String {
+        match self.scene.on_grid() {
+            true => PIXEL_PENCIL.to_string(),
+            false => self.brush.clone(),
+        }
+    }
+
+    pub(super) fn string_px(&self) -> f32 {
+        self.settings.strings.get(&self.string_key()).copied().unwrap_or(0.0)
+    }
+
+    fn string_on_canvas(&self) -> f32 {
+        self.string_px() / self.view.map_or(1.0, |v| v.zoom).max(1e-3)
+    }
+
     fn tuned(&self, id: &str, def: &BrushDef) -> Tuning {
         let tuning = Tuning {
             taper: hand_taper(id, def),
@@ -4089,8 +4128,11 @@ impl Editor {
         } else {
             PressureCurve::default()
         };
-        let mut recorder = Recorder::new(curve, tuning.stabilizer, tuning.smoothing);
-        let sample = recorder.push(raw_of(e, c, 0.0));
+        let mut recorder = Recorder::new(curve, tuning.stabilizer, tuning.smoothing)
+            .with_string(self.string_on_canvas(), self.settings.string_finish);
+        let Some(sample) = recorder.push(raw_of(e, c, 0.0)) else {
+            return Ok(());
+        };
         if brush.def.color.is_some_and(|c| c.uses_second()) {
             stroke.second = Some(klad_core::color::to_u16(self.second));
         }
@@ -4736,6 +4778,7 @@ impl Editor {
         self.decorate(ui, view, rect);
         let painter = ui.painter().with_clip_rect(rect);
         self.decorate_bones(&painter, |c| rect.min + view.to_screen(c, rect.size()), hover);
+        self.decorate_string(&painter, |c| rect.min + view.to_screen(c, rect.size()));
         if self.live.is_some()
             || self.lasso.is_some()
             || self.drag.is_some()
@@ -4750,6 +4793,30 @@ impl Editor {
         }
         self.share_selection();
         Ok(())
+    }
+
+    pub(super) fn string_point(&self) -> Option<[f32; 2]> {
+        match (&self.live, &self.pixel_live) {
+            (Some(live), _) => live.recorder.string_point(),
+            (None, Some(pixels)) => pixels.string.and_then(|s| s.point()),
+            (None, None) => None,
+        }
+    }
+
+    fn decorate_string(&self, painter: &egui::Painter, to_screen: impl Fn(Vec2) -> Pos2) {
+        let (Some([x, y]), Some(pen)) = (self.string_point(), self.pen_down) else {
+            return;
+        };
+        let brush = to_screen(Vec2::new(x, y));
+        let ring = self.string_px();
+        [(3.0, Color32::from_black_alpha(140)), (1.2, Color32::WHITE)]
+            .into_iter()
+            .for_each(|(width, colour)| {
+                let line = egui::Stroke::new(width, colour);
+                painter.circle_stroke(pen, ring, line);
+                painter.line_segment([brush, pen], line);
+            });
+        painter.circle_filled(brush, 3.5, crate::theme::MARK);
     }
 
     pub(super) fn fitted(&self, area: Vec2) -> View {

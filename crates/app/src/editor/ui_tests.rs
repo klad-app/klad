@@ -10583,3 +10583,162 @@ fn pasting_shapes_into_another_drawing_brings_their_pictures_but_never_one_that_
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn wobbled(h: &mut Harness<'static, Editor>, points: &[(f32, f32)]) -> bool {
+    let first = canvas_at(h, points[0].0, points[0].1);
+    h.hover_at(first);
+    h.run_steps(1);
+    h.drag_at(first);
+    h.run_steps(1);
+    let ring = h.state().string_point().is_some();
+    points[1..].iter().for_each(|(x, y)| {
+        let at = canvas_at(h, *x, *y);
+        h.hover_at(at);
+        h.run_steps(1);
+    });
+    let (x, y) = points[points.len() - 1];
+    let last = canvas_at(h, x, y);
+    h.drop_at(last);
+    h.run_steps(3);
+    ring
+}
+
+#[test]
+fn a_string_keeps_a_wobbling_pen_on_a_smooth_line_and_finishes_at_the_pointer_when_asked() {
+    let path = sample("string");
+    let mut h = harness(editor(&path), vec2(1440.0, 900.0));
+    activate(&mut h, "notes");
+    assert_eq!(h.state().brush, "ink");
+    h.state_mut().tuning.stabilizer = 0.0;
+    h.state_mut().settings.strings.insert("ink".into(), 30.0);
+    let string = 30.0 / h.state().view.unwrap().zoom;
+    let line = |h: &mut Harness<'static, Editor>, y: f32, finish: bool| {
+        h.state_mut().settings.string_finish = finish;
+        let points: Vec<(f32, f32)> = (0..=50)
+            .map(|i| (60.0 + i as f32 * 4.0, y + if i % 2 == 0 { 4.0 } else { -4.0 }))
+            .collect();
+        assert!(wobbled(h, &points), "the string shows while painting");
+        h.state()
+            .scene
+            .active_marks()
+            .last()
+            .and_then(|m| m.as_stroke().cloned())
+            .unwrap()
+    };
+    let on = line(&mut h, 150.0, true);
+    let off_line = on.samples[10..on.samples.len() - 2]
+        .iter()
+        .map(|s| (s.pos().1 - 150.0).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        off_line < 2.0,
+        "a pen wobbling 4 px either way inside the string leaves a line within 2 px of straight: {off_line}"
+    );
+    let end = on.samples.last().unwrap().pos();
+    assert!(
+        (end.0 - 260.0).abs() < 1.0 && (end.1 - 154.0).abs() < 1.0,
+        "finish at the pointer runs the line on to the pen: {end:?}"
+    );
+    let off = line(&mut h, 250.0, false);
+    let end = off.samples.last().unwrap().pos();
+    assert!(
+        end.0 < 260.0 - string * 0.5,
+        "without it the line ends at the brush, a string ({string}) behind the pen: {end:?}"
+    );
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn the_pixel_pencil_on_a_string_draws_one_whole_pixel_a_column() {
+    let path = pixel_sample("pencil-string");
+    let mut h = harness(editor(&path), vec2(1440.0, 900.0));
+    h.state_mut().tool = Tool::Brush;
+    h.run_steps(2);
+    assert_eq!(h.state().string_key(), "pixel pencil");
+    let points: Vec<(f32, f32)> = (0..=40)
+        .map(|i| (4.5 + i as f32 * 0.5, 10.5 + if i % 2 == 0 { 0.9 } else { -0.9 }))
+        .collect();
+    let cells = |h: &mut Harness<'static, Editor>| -> Vec<[u32; 2]> {
+        let before = h.state().scene.active_marks().len();
+        let ring = wobbled(h, &points);
+        assert_eq!(
+            ring,
+            !h.state().settings.strings.is_empty(),
+            "the string shows only when set"
+        );
+        ready(h);
+        h.state().scene.active_marks()[before]
+            .as_fill()
+            .unwrap()
+            .coverage
+            .cells()
+            .collect()
+    };
+    let zoom = h.state().view.unwrap().zoom;
+    h.state_mut().settings.strings.insert("pixel pencil".into(), 3.0 * zoom);
+    let pulled = cells(&mut h);
+    let columns: std::collections::BTreeSet<u32> = pulled.iter().map(|c| c[0]).collect();
+    assert_eq!(
+        columns.len(),
+        pulled.len(),
+        "one whole pixel a column, however the pen wobbles: {pulled:?}"
+    );
+    assert!(
+        columns.contains(&4) && columns.last().is_some_and(|c| (20..24).contains(c)),
+        "from where it began to the brush, a string short of the pointer: {pulled:?}"
+    );
+    h.state_mut().settings.string_finish = true;
+    let finished = cells(&mut h);
+    assert!(
+        finished.iter().any(|c| c[0] == 24),
+        "finish at the pointer runs on to the pointer: {finished:?}"
+    );
+    h.state_mut().settings.strings.clear();
+    let shaky = cells(&mut h);
+    assert!(
+        shaky.len() > pulled.len(),
+        "without a string the same wobble climbs between rows: {shaky:?}"
+    );
+    let _ = std::fs::remove_dir_all(&path);
+}
+
+#[test]
+fn a_brushs_string_is_kept_in_klads_settings_across_a_restart_and_not_in_the_drawing() {
+    let path = sample("string-kept");
+    let file = path.with_extension("settings.json");
+    let mut first = editor(&path);
+    first.settings_path = Some(file.clone());
+    let mut h = harness(first, vec2(1440.0, 900.0));
+    activate(&mut h, "notes");
+    h.state_mut().invoke(Cmd::BrushWindow).unwrap();
+    h.run_steps(3);
+    assert!(
+        h.query_all_by_label_contains("string px").next().is_some(),
+        "the brush window has the string next to the stabiliser"
+    );
+    assert!(
+        !Settings::default().string_finish,
+        "finish at the pointer starts off, so a lifted pen leaves the line at the brush"
+    );
+    h.state_mut().settings.strings.insert("ink".into(), 22.0);
+    h.state_mut().settings.string_finish = true;
+    h.state_mut().settings_dirty = true;
+    h.run_steps(2);
+    let kept = Settings::load(&file);
+    assert_eq!(kept.strings.get("ink"), Some(&22.0));
+    assert!(kept.string_finish);
+    let mut again = editor(&path);
+    again.settings = kept;
+    assert_eq!(again.string_px(), 22.0, "the ink brush keeps its string");
+    again.brush = "pencil".into();
+    assert_eq!(again.string_px(), 0.0, "other brushes keep their own");
+    let brushes = std::fs::read_dir(path.join("brushes"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+        .collect::<String>();
+    assert!(!brushes.contains("string"), "the drawing's brushes do not change");
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_dir_all(&path);
+}

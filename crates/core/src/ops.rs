@@ -654,6 +654,8 @@ pub struct StrokeSpec {
     pub second: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub string: Option<f32>,
 }
 
 fn default_brush() -> String {
@@ -1657,6 +1659,10 @@ impl StrokeSpec {
         if taper.iter().any(|t| !(0.0..=10_000.0).contains(t)) {
             bail!("taper lengths must be within 0..10000 px");
         }
+        let string = self.string.unwrap_or(0.0);
+        if !(0.0..=10_000.0).contains(&string) {
+            bail!("the string must be within 0..10000 px");
+        }
         let color = match &self.normal {
             Some(text) => {
                 let [r, g, b] = crate::maps::encoded(crate::maps::direction(text)?);
@@ -1706,17 +1712,33 @@ impl StrokeSpec {
                 stroke.flow = self.flow;
                 stroke.taper = taper;
                 stroke.second = second.map(crate::color::to_u16);
-                stroke.samples = line
-                    .iter()
-                    .enumerate()
-                    .map(|(k, [x, y, p])| {
-                        Sample::quantize(*x, *y, *p, (self.tilt[0], self.tilt[1]), if k == 0 { 0.0 } else { dt })
-                    })
+                stroke.samples = on_string(&line, string, dt)
+                    .into_iter()
+                    .map(|([x, y, p], dt)| Sample::quantize(x, y, p, (self.tilt[0], self.tilt[1]), dt))
                     .collect();
                 stroke
             })
             .collect())
     }
+}
+
+fn on_string(line: &[[f32; 3]], length: f32, dt: f32) -> Vec<([f32; 3], f32)> {
+    let timed = line
+        .iter()
+        .enumerate()
+        .map(|(k, p)| (*p, if k == 0 { 0.0 } else { dt }));
+    if length <= 0.0 {
+        return timed.collect();
+    }
+    let mut string = crate::stroke::Lazy::new(length);
+    let pulled: Vec<([f32; 3], f32)> = timed
+        .filter_map(|([x, y, p], dt)| string.pull(x, y, dt).map(|([x, y], dt)| ([x, y, p], dt)))
+        .collect();
+    let last = line.last().map_or(0.0, |p| p[2]);
+    pulled
+        .into_iter()
+        .chain(string.finish().map(|([x, y], dt)| ([x, y, last], dt)))
+        .collect()
 }
 
 fn take_str(map: &mut Map<String, Value>, key: &str) -> Result<Option<String>> {

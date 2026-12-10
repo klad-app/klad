@@ -2397,6 +2397,9 @@ Options:
 
           [alias: --facing]
 
+      --string <PX>
+          A pulled string this many px long: the brush hangs behind the points and moves only when the string is taut, so wobbles inside it leave a smooth line; the stroke ends at the last point. The same as the string in the editor's brush options, in canvas px
+
       --render
           Render a preview after the edit and print its path
 
