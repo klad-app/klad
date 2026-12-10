@@ -10684,8 +10684,14 @@ fn the_pixel_pencil_on_a_string_draws_one_whole_pixel_a_column() {
         "one whole pixel a column, however the pen wobbles: {pulled:?}"
     );
     assert!(
-        columns.contains(&4) && columns.contains(&24),
-        "from where it began to the pointer: {pulled:?}"
+        columns.contains(&4) && columns.last().is_some_and(|c| (20..24).contains(c)),
+        "from where it began to the brush, a string short of the pointer: {pulled:?}"
+    );
+    h.state_mut().settings.string_finish = true;
+    let finished = cells(&mut h);
+    assert!(
+        finished.iter().any(|c| c[0] == 24),
+        "finish at the pointer runs on to the pointer: {finished:?}"
     );
     h.state_mut().settings.strings.clear();
     let shaky = cells(&mut h);
