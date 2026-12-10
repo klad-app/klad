@@ -143,6 +143,16 @@ fn unique(dir: &Path, name: &std::ffi::OsStr) -> PathBuf {
         .unwrap_or(first)
 }
 
+const RECYCLE: &str = "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($env:KLAD_RECYCLE, 'OnlyErrorDialogs', 'SendToRecycleBin')";
+
+pub fn plain(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 pub fn trash(path: &Path) -> Result<PathBuf> {
     trash_to(path, std::env::var_os("KLAD_TRASH").map(PathBuf::from))
 }
@@ -164,13 +174,9 @@ pub fn trash_to(path: &Path, stand_in: Option<PathBuf>) -> Result<PathBuf> {
             .with_context(|| format!("{} could not go to the Trash: move it there in Finder", path.display()));
     }
     if cfg!(target_os = "windows") {
-        let full = fs::canonicalize(path)?;
-        let script = format!(
-            "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{}', 'OnlyErrorDialogs', 'SendToRecycleBin')",
-            full.display().to_string().replace('\'', "''")
-        );
         let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
+            .args(["-NoProfile", "-Command", RECYCLE])
+            .env("KLAD_RECYCLE", plain(fs::canonicalize(path)?))
             .output()
             .context("the recycle bin could not be reached")?;
         if !out.status.success() || path.exists() {
@@ -331,6 +337,46 @@ mod tests {
     use super::*;
     use crate::bundle::Bundle;
     use crate::doc::Document;
+
+    #[test]
+    fn a_windows_path_loses_its_long_path_prefix() {
+        assert_eq!(
+            plain(PathBuf::from(r"\\?\C:\Users\me\klad\klad.exe")),
+            PathBuf::from(r"C:\Users\me\klad\klad.exe")
+        );
+        let share = PathBuf::from(r"\\?\UNC\server\share\klad.exe");
+        assert_eq!(plain(share.clone()), share, "a network path keeps its form");
+        assert_eq!(
+            plain(PathBuf::from("/usr/local/bin/klad")),
+            PathBuf::from("/usr/local/bin/klad")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drawing_goes_to_the_recycle_bin_whatever_quotes_and_commands_its_name_holds() {
+        let dir = std::env::temp_dir().join(format!("klad-recycle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = format!("klad-recycle-ran-{}", std::process::id());
+        let ran = PathBuf::from(&marker);
+        let _ = fs::remove_file(&ran);
+        let names = [
+            "the cat\u{2019}s hat.klad".to_string(),
+            "it's a cat.klad".to_string(),
+            format!("x\u{2019}); New-Item {marker}; (\u{2019}.klad"),
+        ];
+        names.iter().for_each(|name| {
+            let drawing = dir.join(name);
+            Bundle::create(&drawing, Document::new(16, 16)).unwrap();
+            trash_to(&drawing, None).unwrap();
+            assert!(!drawing.exists(), "{name} is still there");
+        });
+        let commanded = ran.exists();
+        let _ = fs::remove_file(&ran);
+        assert!(!commanded, "a command in a drawing's name ran");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn drawings_are_copied_without_their_cache_renamed_found_by_tag_and_trashed() {
