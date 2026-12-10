@@ -575,10 +575,7 @@ impl Editor {
             }
         }
         if let Some(release) = &self.update {
-            ui.horizontal(|ui| {
-                ui.label(crate::updates::summary(release));
-                ui.hyperlink_to("what changed", &release.url);
-            });
+            crate::updates::show(ui, release, crate::updates::downloads().as_deref());
         }
         ui.horizontal(|ui| {
             let checking = self.update_check.is_some();

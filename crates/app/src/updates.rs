@@ -185,6 +185,24 @@ pub fn feed() -> String {
     std::env::var("KLAD_UPDATE_FEED").unwrap_or_else(|_| feed_for(option_env!("KLAD_SITE"), env!("CARGO_PKG_VERSION")))
 }
 
+pub fn downloads() -> Option<String> {
+    downloads_for(option_env!("KLAD_DOWNLOADS"))
+}
+
+fn downloads_for(built: Option<&str>) -> Option<String> {
+    built.map(str::trim).filter(|page| !page.is_empty()).map(str::to_string)
+}
+
+pub fn show(ui: &mut egui::Ui, release: &Release, downloads: Option<&str>) {
+    ui.horizontal(|ui| {
+        ui.label(summary(release));
+        ui.hyperlink_to("what changed", &release.url);
+        if let Some(page) = downloads {
+            ui.hyperlink_to("get the installer", page);
+        }
+    });
+}
+
 fn feed_for(site: Option<&str>, version: &str) -> String {
     match site.map(|s| s.trim_end_matches('/')).filter(|s| !s.is_empty()) {
         Some(site) => format!("{site}/api/appcast/{}", parts(version).first().copied().unwrap_or(0)),
@@ -195,6 +213,35 @@ fn feed_for(site: Option<&str>, version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_told_where_its_installers_are_links_to_them_beside_what_changed() {
+        use egui_kittest::kittest::Queryable;
+        assert_eq!(
+            downloads_for(None),
+            None,
+            "a build from source has no installers to point at"
+        );
+        assert_eq!(downloads_for(Some(" ")), None);
+        assert_eq!(
+            downloads_for(Some(" https://klad.studio/account ")).as_deref(),
+            Some("https://klad.studio/account")
+        );
+        let release = Release {
+            version: "9.0.0".into(),
+            url: "https://github.com/klad-app/klad/releases/tag/v9.0.0".into(),
+            notes: "- Paint over".into(),
+        };
+        let shown = |downloads: Option<&'static str>| {
+            let release = release.clone();
+            let mut h = egui_kittest::Harness::builder().build_ui(move |ui| show(ui, &release, downloads));
+            h.run_steps(2);
+            ["klad 9.0.0 is out: Paint over", "what changed", "get the installer"]
+                .map(|label| h.query_by_label(label).is_some())
+        };
+        assert_eq!(shown(None), [true, true, false]);
+        assert_eq!(shown(Some("https://klad.studio/account")), [true, true, true]);
+    }
 
     #[test]
     fn a_newer_release_in_the_feed_is_found_once_a_day_and_never_when_off() {
