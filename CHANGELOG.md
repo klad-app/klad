@@ -1,6 +1,7 @@
 # Changelog
 
-## Unreleased
+## 1.0.3
+Klad build for Windows. A smooth-lines stabilizer for the brush, separate smudge and blend tools, and eyedropper tool. Lots of performance improvements!
 
 ### Added
 
