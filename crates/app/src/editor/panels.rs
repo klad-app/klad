@@ -574,11 +574,15 @@ impl Editor {
                 self.update_said = None;
             }
         }
-        if let Some(release) = &self.update {
-            ui.horizontal(|ui| {
-                ui.label(crate::updates::summary(release));
-                ui.hyperlink_to("what changed", &release.url);
-            });
+        if let Some(release) = &self.update
+            && crate::updates::show(
+                ui,
+                release,
+                crate::updater::offered(release),
+                crate::updates::downloads().as_deref(),
+            )
+        {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         ui.horizontal(|ui| {
             let checking = self.update_check.is_some();

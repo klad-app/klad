@@ -17,7 +17,7 @@
 - **Site and guides:** [klad.studio](https://klad.studio), with these drawings replayed stroke by stroke.
 - **Made with klad:** made something? [Send it in](https://github.com/klad-app/klad/issues/new?template=made-with-klad.yml) for the gallery on klad.studio.
 - **Licence:** source-available, not open source. Free to build and use for yourself, and inside a company with less than 500,000 euros a year in revenue. See [Licence](#licence).
-- **Runs on:** macOS, with pen pressure and tilt. It also builds and passes its tests on Linux and Windows, checked on every change: see [What's rough](#whats-rough).
+- **Runs on:** macOS and Windows, with pen pressure and tilt. It also builds and passes its tests on Linux, checked on every change: see [What's rough](#whats-rough).
 - **Status:** early, and you build it yourself: see [Try it](#try-it).
 
 ## Why not just generate the picture?
@@ -142,7 +142,7 @@ What you build is for your own use, or your company's if it had less than 500,00
 
 ## What's rough
 
-- **The ready-made app is for the Mac only.** On Windows and Linux you build klad yourself for now.
+- **The ready-made apps are for the Mac and Windows.** On Linux you build klad yourself for now.
 - **The editor is made on a Mac.** On Linux it starts and you draw with the mouse: tablets give no pressure there yet. On Windows it builds, its tests pass and the pen works through Windows Ink, but it is drawn with far less than on a Mac, so tell us what you see.
 - **Bones are a preview:** their commands may still change.
 - **The file format still moves.** Drawings keep opening as klad changes: a new format version comes with a migration.

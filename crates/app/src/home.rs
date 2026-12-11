@@ -609,11 +609,15 @@ impl Home {
                                 ui.label(RichText::new(env!("CARGO_PKG_VERSION")).color(theme::WEAK))
                                     .hint(format!("version {}", crate::VERSION));
                             });
-                            if let Some(release) = &self.update {
-                                ui.horizontal(|ui| {
-                                    ui.label(updates::summary(release));
-                                    ui.hyperlink_to("what changed", &release.url);
-                                });
+                            if let Some(release) = &self.update
+                                && updates::show(
+                                    ui,
+                                    release,
+                                    crate::updater::offered(release),
+                                    updates::downloads().as_deref(),
+                                )
+                            {
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                             ui.add_space(theme::space::XL);
                             chosen = start.ui(ui, &mut self.settings);
@@ -1642,6 +1646,11 @@ mod tests {
         );
         assert!(h.query_by_label("klad 9.0.0 is out: Paint over").is_some());
         assert!(h.query_by_label("what changed").is_some());
+        assert_eq!(
+            h.query_by_label("get the installer").is_some(),
+            updates::downloads().is_some(),
+            "only a build that was told where its installers are links to them"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -31,6 +31,7 @@ jobs:
     env:
       VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
       KLAD_SIGN: "1"
+      KLAD_SITE: https://klad.studio
     steps:
       - name: The version
         run: |

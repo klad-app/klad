@@ -188,8 +188,7 @@ pub fn image(src: &str) -> Result<Image> {
     if let Some(found) = PICTURES.lock().unwrap_or_else(|e| e.into_inner()).get(src) {
         return Ok(found.clone());
     }
-    let path =
-        find(IMAGES, src).ok_or_else(|| missing(IMAGES, src, "picture", NOT_IN_IMAGES))?;
+    let path = find(IMAGES, src).ok_or_else(|| missing(IMAGES, src, "picture", NOT_IN_IMAGES))?;
     let rgba = decode(&std::fs::read(&path)?).with_context(|| format!("picture {src}"))?;
     let info = ImageInfo::new(
         (rgba.width as i32, rgba.height as i32),

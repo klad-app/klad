@@ -26,6 +26,7 @@ mod start;
 mod stats;
 mod sync;
 mod theme;
+mod updater;
 pub mod updates;
 mod view;
 mod welcome;

@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use klad_core::drawings::plain;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -51,30 +52,22 @@ fn link(exe: &Path, dir: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
+const ON_PATH: &str = "$d=$env:KLAD_FOLDER; $p=[Environment]::GetEnvironmentVariable('Path','User'); if (-not ($p -split ';' -contains $d)) { [Environment]::SetEnvironmentVariable('Path', (@($p,$d) | Where-Object { $_ }) -join ';', 'User') }";
+
+#[cfg(windows)]
 fn link(exe: &Path, _dir: &Path) -> Result<PathBuf> {
     let folder = exe.parent().context("klad.exe has no folder")?;
     if on_path(folder) {
         return Ok(exe.to_path_buf());
     }
-    let script = format!(
-        "$p=[Environment]::GetEnvironmentVariable('Path','User'); if (-not ($p -split ';' -contains '{0}')) {{ [Environment]::SetEnvironmentVariable('Path', (@($p,'{0}') | Where-Object {{ $_ }}) -join ';', 'User') }}",
-        folder.display().to_string().replace('\'', "''")
-    );
     let status = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
+        .args(["-NoProfile", "-Command", ON_PATH])
+        .env("KLAD_FOLDER", folder)
         .status()?;
     if !status.success() {
         bail!("adding {} to your PATH failed", folder.display());
     }
     Ok(exe.to_path_buf())
-}
-
-fn plain(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy().to_string();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => path,
-    }
 }
 
 pub fn install(dir: Option<&Path>) -> Result<()> {
@@ -111,24 +104,5 @@ mod tests {
         let target = std::fs::read_link(dir.join("klad")).unwrap();
         assert_eq!(target, std::env::current_exe().unwrap().canonicalize().unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod paths {
-    use super::*;
-
-    #[test]
-    fn a_windows_path_goes_on_the_path_without_its_long_path_prefix() {
-        assert_eq!(
-            plain(PathBuf::from(r"\\?\C:\Users\me\klad\klad.exe")),
-            PathBuf::from(r"C:\Users\me\klad\klad.exe")
-        );
-        let share = PathBuf::from(r"\\?\UNC\server\share\klad.exe");
-        assert_eq!(plain(share.clone()), share, "a network path keeps its form");
-        assert_eq!(
-            plain(PathBuf::from("/usr/local/bin/klad")),
-            PathBuf::from("/usr/local/bin/klad")
-        );
     }
 }
