@@ -609,8 +609,15 @@ impl Home {
                                 ui.label(RichText::new(env!("CARGO_PKG_VERSION")).color(theme::WEAK))
                                     .hint(format!("version {}", crate::VERSION));
                             });
-                            if let Some(release) = &self.update {
-                                updates::show(ui, release, updates::downloads().as_deref());
+                            if let Some(release) = &self.update
+                                && updates::show(
+                                    ui,
+                                    release,
+                                    crate::updater::offered(release),
+                                    updates::downloads().as_deref(),
+                                )
+                            {
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                             ui.add_space(theme::space::XL);
                             chosen = start.ui(ui, &mut self.settings);

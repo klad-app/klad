@@ -50,8 +50,14 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 
 [Run]
 Filename: "{app}\klad-editor.exe"; Description: "{cm:LaunchProgram,klad}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\klad-editor.exe"; Flags: nowait; Check: Relaunch
 
 [Code]
+function Relaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;
+
 function OnPath(Path, Dir: string): Boolean;
 begin
   Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Path) + ';') > 0;

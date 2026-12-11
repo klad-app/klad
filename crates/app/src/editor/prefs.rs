@@ -301,7 +301,7 @@ impl Editor {
             ui.end_row();
             row_label(ui, "Every day");
             let mut check = self.settings.check_updates;
-            let asks = if crate::sparkle::running() {
+            let asks = if crate::sparkle::running() || (cfg!(windows) && crate::updates::site().is_some()) {
                 "asks klad.studio at most once a day; an update installs only when you say so"
             } else {
                 "asks the release page on GitHub at most once a day; nothing is installed without you"
