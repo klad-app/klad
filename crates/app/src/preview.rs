@@ -1,11 +1,11 @@
-use crate::composite::{compose_items, dilate, effect_reach};
+use crate::composite::{compose_items, dilate, effect_reach, shown_tiles};
 use anyhow::{Result, anyhow, bail};
 use half::f16;
 use klad_brush::grain::GRAIN_SIZE;
 use klad_brush::tiles::{Heights, TILE, TILE_PX, Tile};
 use klad_brush::{BrushSet, CelReplay, Raster};
 use klad_core::bundle::Bundle;
-use klad_core::doc::{Document, Kind, Layer, Node};
+use klad_core::doc::{Document, Layer, Loc, Node};
 use klad_core::markedit::{Affine, MarkTransform, apply_affine, invert, parse_address, transform_mark, union};
 use klad_core::ops::{Op, apply_all};
 use klad_core::stroke::Mark;
@@ -58,12 +58,17 @@ pub struct Done {
     pub exact: bool,
 }
 
+fn shown_cel(doc: &Document, frame: u32, cel: &str, tiles: impl IntoIterator<Item = usize>) -> Vec<usize> {
+    match doc.locate(cel) {
+        Some(Loc::Cel(path, _)) => shown_tiles(doc, frame, &path, tiles),
+        _ => tiles.into_iter().collect(),
+    }
+}
+
 fn vector_nodes(doc: &klad_core::doc::Document, frame: u32) -> BTreeMap<String, Vec<Node>> {
-    doc.all_layers()
-        .into_iter()
-        .filter(|l| l.kind() == Kind::Vector)
-        .filter_map(|l| l.content_at(frame))
-        .map(|c| (c.id.clone(), c.nodes.clone()))
+    doc.vectors_at(frame)
+        .iter()
+        .map(|p| (p.cel.id.clone(), p.nodes()))
         .collect()
 }
 
@@ -489,8 +494,12 @@ fn shifted(snap: &Snapshot, lifts: &Lifts, transform: &MarkTransform) -> Result<
             .into_iter()
             .filter_map(|(i, tile)| tile.map(|t| (i, t)))
             .for_each(|(i, tile)| raster.restore(i, &tile));
-        changed.extend(to);
-        changed.extend(tiles_over([x0, y0, x1, y1], cols, rows));
+        changed.extend(shown_cel(
+            &snap.bundle.doc,
+            snap.frame,
+            cel,
+            to.into_iter().chain(tiles_over([x0, y0, x1, y1], cols, rows)),
+        ));
         rasters.insert(cel.clone(), raster);
         Ok::<_, anyhow::Error>(())
     })?;
@@ -598,7 +607,8 @@ impl Job {
                     .apply_change(&snap.bundle.doc, &plan, &mut marks, change, &pending.cel)
             })?;
             let mut raster = rasters.get(&pending.cel).cloned().unwrap_or_else(|| Raster::new(w, h));
-            changed.extend(replay.update(&mut raster, marks, &snap.brushes)?.tiles);
+            let own = replay.update(&mut raster, marks, &snap.brushes)?.tiles;
+            changed.extend(shown_cel(&doc, snap.frame, &pending.cel, own));
             rasters.insert(pending.cel.clone(), raster);
             Ok::<_, anyhow::Error>(())
         })?;

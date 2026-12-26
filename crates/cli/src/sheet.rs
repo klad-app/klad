@@ -123,7 +123,7 @@ pub fn render(path: &Path, args: &Sheet, look: &Look, out: Option<PathBuf>) -> R
                 .par_iter()
                 .map(|(frame, _)| {
                     let plan = ghosts(*frame);
-                    let onions: Option<Onions> = with_onion.then(|| onion::build(doc, &plan, &rasters));
+                    let onions: Option<Onions> = with_onion.then(|| onion::build(doc, &plan, &rasters)).transpose()?;
                     let overlay = (kinds.arcs || kinds.parts).then(|| klad_render::overlay::Overlay {
                         marks: parts.get(frame).cloned().unwrap_or_default(),
                         boxes: kinds.parts,

@@ -89,10 +89,12 @@ pub fn load_cels_at(
     let (w, h) = (bundle.doc.canvas.width, bundle.doc.canvas.height);
     let scaled = (detail != 1.0).then(|| brushes.at_scale(detail));
     cels.par_iter()
+        .filter(|(_, cel, kind)| *kind != Kind::Vector || !bundle.doc.vector_at(cel, 0).is_some_and(|p| p.keyed()))
         .map(|(layer, cel, kind)| {
+            let nodes = || bundle.doc.vector_at(cel, 0).map_or(Vec::new(), |p| p.nodes());
             let raster = match (kind, &scaled) {
-                (Kind::Vector, None) => rasterize_nodes(&nodes_of(&bundle.doc, cel), w, h)?,
-                (Kind::Vector, Some(_)) => rasterize_nodes_at(&nodes_of(&bundle.doc, cel), w, h, detail)?,
+                (Kind::Vector, None) => rasterize_nodes(&nodes(), w, h)?,
+                (Kind::Vector, Some(_)) => rasterize_nodes_at(&nodes(), w, h, detail)?,
                 (_, None) => load_cel(bundle, brushes, layer, cel, true)?.raster,
                 (_, Some(scaled)) => replay_at(bundle, scaled, layer, cel, detail)?,
             };
@@ -199,13 +201,6 @@ fn replay_at(bundle: &Bundle, brushes: &BrushSet, layer: &str, cel: &str, detail
         .raster)
 }
 
-fn nodes_of(doc: &Document, cel: &str) -> Vec<Node> {
-    match doc.item(cel) {
-        Some(klad_core::doc::Item::Cel(_, c)) => c.nodes.clone(),
-        _ => Vec::new(),
-    }
-}
-
 #[derive(Default)]
 pub struct Vectors {
     known: BTreeMap<String, (u64, Raster)>,
@@ -215,14 +210,12 @@ impl Vectors {
     pub fn add_to(&mut self, doc: &Document, frame: u32, rasters: &mut Rasters) -> Result<()> {
         let (w, h) = (doc.canvas.width, doc.canvas.height);
         let cels: Vec<(String, u64, Vec<Node>)> = doc
-            .all_layers()
-            .into_iter()
-            .filter(|l| l.kind() == Kind::Vector)
-            .filter_map(|l| l.content_at(frame))
-            .map(|c| {
-                let nodes = klad_core::doc::nodes_at(&c.nodes, frame);
+            .vectors_at(frame)
+            .iter()
+            .map(|p| {
+                let nodes = p.nodes();
                 let hash = fnv(FNV_OFFSET, &serde_json::to_vec(&nodes).unwrap_or_default());
-                (c.id.clone(), hash, nodes)
+                (p.cel.id.clone(), hash, nodes)
             })
             .collect();
         let fresh = cels

@@ -1,4 +1,5 @@
 use crate::Rasters;
+use anyhow::Result;
 use half::f16;
 use klad_brush::Raster;
 use klad_brush::tiles::TILE_PX;
@@ -47,10 +48,13 @@ impl Default for Onion {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ghost {
     pub cel: String,
+    pub frame: u32,
     pub step: i32,
     pub alpha: f32,
     pub tint: Option<[f32; 3]>,
 }
+
+type Step = (i32, u32, String);
 
 struct Exposure {
     start: u32,
@@ -76,7 +80,7 @@ fn window(onion: &Onion, frame: u32, frames: u32) -> (u32, u32, bool) {
     }
 }
 
-fn by_drawings(layer: &Layer, frame: u32, onion: &Onion, (from, to, wraps): (u32, u32, bool)) -> Vec<(i32, String)> {
+fn by_drawings(layer: &Layer, frame: u32, onion: &Onion, (from, to, wraps): (u32, u32, bool)) -> Vec<Step> {
     let list = exposures(layer, from, to);
     let current = layer.cel_at(frame).map_or(frame, |c| c.frame.max(from));
     let earlier: Vec<&Exposure> = list.iter().filter(|e| e.start < current).rev().collect();
@@ -88,11 +92,11 @@ fn by_drawings(layer: &Layer, frame: u32, onion: &Onion, (from, to, wraps): (u32
         ),
         false => (earlier, later),
     };
-    let side = |list: Vec<&Exposure>, count: u32, sign: i32| -> Vec<(i32, String)> {
+    let side = |list: Vec<&Exposure>, count: u32, sign: i32| -> Vec<Step> {
         list.into_iter()
             .take(count as usize)
             .enumerate()
-            .map(|(k, e)| (sign * (k as i32 + 1), e.content.clone()))
+            .map(|(k, e)| (sign * (k as i32 + 1), e.start, e.content.clone()))
             .collect()
     };
     let mut out = side(before, onion.before, -1);
@@ -100,7 +104,7 @@ fn by_drawings(layer: &Layer, frame: u32, onion: &Onion, (from, to, wraps): (u32
     out
 }
 
-fn by_frames(layer: &Layer, frame: u32, onion: &Onion, (from, to, wraps): (u32, u32, bool)) -> Vec<(i32, String)> {
+fn by_frames(layer: &Layer, frame: u32, onion: &Onion, (from, to, wraps): (u32, u32, bool)) -> Vec<Step> {
     let len = (to - from + 1) as i64;
     let at = |k: i64| -> Option<u32> {
         let f = frame as i64 + k;
@@ -109,10 +113,10 @@ fn by_frames(layer: &Layer, frame: u32, onion: &Onion, (from, to, wraps): (u32, 
             false => (from as i64..=to as i64).contains(&f).then_some(f as u32),
         }
     };
-    let side = |count: u32, sign: i64| -> Vec<(i32, String)> {
+    let side = |count: u32, sign: i64| -> Vec<Step> {
         (1..=count as i64)
             .map_while(|k| at(sign * k).map(|f| (k, f)))
-            .filter_map(|(k, f)| layer.content_at(f).map(|c| ((sign * k) as i32, c.id.clone())))
+            .filter_map(|(k, f)| layer.content_at(f).map(|c| ((sign * k) as i32, f, c.id.clone())))
             .collect()
     };
     let mut out = side(onion.before, -1);
@@ -130,19 +134,20 @@ pub fn ghosts(layer: &Layer, frame: u32, frames: u32, onion: &Onion) -> Vec<Ghos
         By::Frames => by_frames(layer, frame, onion, span),
     };
     let current = layer.content_at(frame).map(|c| c.id.clone());
-    let mut nearest: Vec<(i32, String)> = steps
+    let mut nearest: Vec<Step> = steps
         .into_iter()
-        .filter(|(_, cel)| Some(cel) != current.as_ref())
+        .filter(|(_, _, cel)| Some(cel) != current.as_ref())
         .collect();
-    nearest.sort_by_key(|(step, _)| (step.abs(), *step > 0));
+    nearest.sort_by_key(|(step, _, _)| (step.abs(), *step > 0));
     let mut seen = BTreeSet::new();
     let mut out: Vec<Ghost> = nearest
         .into_iter()
-        .filter(|(_, cel)| seen.insert(cel.clone()))
-        .map(|(step, cel)| Ghost {
+        .filter(|(_, _, cel)| seen.insert(cel.clone()))
+        .map(|(step, frame, cel)| Ghost {
             alpha: onion.opacity * onion.falloff.powi(step.abs() - 1),
             tint: onion.tint.then_some(if step < 0 { BEFORE } else { AFTER }),
             cel,
+            frame,
             step,
         })
         .collect();
@@ -231,12 +236,24 @@ pub fn paint(ghosts: &[Ghost], rasters: &Rasters, width: u32, height: u32) -> Ra
     out
 }
 
-pub fn build(doc: &Document, plan: &[(String, Vec<Ghost>)], rasters: &Rasters) -> Onions {
+pub fn build(doc: &Document, plan: &[(String, Vec<Ghost>)], rasters: &Rasters) -> Result<Onions> {
     let (w, h) = (doc.canvas.width, doc.canvas.height);
-    plan.iter()
-        .map(|(layer, ghosts)| (layer.clone(), paint(ghosts, rasters, w, h)))
-        .filter(|(_, r)| r.count() > 0)
-        .collect()
+    let drawn = plan
+        .iter()
+        .map(|(layer, ghosts)| {
+            let own: Rasters = ghosts
+                .iter()
+                .filter_map(|g| match rasters.get(&g.cel) {
+                    Some(raster) => Some(Ok((g.cel.clone(), raster.clone()))),
+                    None => doc
+                        .vector_at(&g.cel, g.frame)
+                        .map(|p| crate::rasterize_nodes(&p.nodes(), w, h).map(|r| (g.cel.clone(), r))),
+                })
+                .collect::<Result<_>>()?;
+            Ok((layer.clone(), paint(ghosts, &own, w, h)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(drawn.into_iter().filter(|(_, r)| r.count() > 0).collect())
 }
 
 pub fn plan_hash(plan: &[(String, Vec<Ghost>)], version: impl Fn(&str) -> u64) -> u64 {
@@ -365,6 +382,7 @@ mod tests {
         let plain = paint(
             &[Ghost {
                 cel: "a".into(),
+                frame: 0,
                 step: -1,
                 alpha: 0.5,
                 tint: None,
@@ -379,12 +397,14 @@ mod tests {
             &[
                 Ghost {
                     cel: "a".into(),
+                    frame: 0,
                     step: -2,
                     alpha: 0.25,
                     tint: Some(BEFORE),
                 },
                 Ghost {
                     cel: "b".into(),
+                    frame: 0,
                     step: 1,
                     alpha: 0.5,
                     tint: Some(AFTER),

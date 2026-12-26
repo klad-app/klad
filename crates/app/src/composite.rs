@@ -7,7 +7,7 @@ use klad_brush::cache::{CelCache, Write};
 use klad_brush::tiles::TILE_PX;
 use klad_brush::{BrushSet, CelReplay, Raster, StrokeBuffer};
 use klad_core::bundle::{Bundle, write_atomic};
-use klad_core::doc::{Blend, Document, Kind, Layer, Loc, MASK, Node};
+use klad_core::doc::{Blend, Document, Kind, Layer, Loc, MASK, Node, Placed};
 use klad_core::fill::{Fill, FillRef};
 use klad_core::history::record;
 use klad_core::look::Effect;
@@ -17,7 +17,7 @@ use klad_core::rng::{FNV_OFFSET, fnv};
 use klad_core::stroke::{Mark, Stroke, decode_cel, encode_cel};
 use klad_render::onion::{self, Ghost, Onion, Onions};
 use klad_render::{
-    Rasters, Swap, SwapTiles, TileItem, TileJob, compose_tile, fill_reference, flatten_with, rasterize_nodes,
+    Moved, Rasters, Swap, SwapTiles, TileItem, TileJob, compose_tile, fill_reference, flatten_with, rasterize_nodes,
 };
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -170,6 +170,55 @@ fn start_redraw(
     rx
 }
 
+struct Shapes {
+    cel: String,
+    hash: u64,
+    state: u64,
+    nodes: Vec<Node>,
+}
+
+struct Drawn {
+    cel: String,
+    hash: u64,
+    state: u64,
+    raster: Raster,
+}
+
+struct Need {
+    cel: String,
+    frame: u32,
+    state: u64,
+}
+
+impl Shapes {
+    fn of(placed: &Placed) -> Self {
+        let nodes = placed.nodes();
+        Self {
+            cel: placed.cel.id.clone(),
+            hash: nodes_hash(&nodes),
+            state: placed.state(),
+            nodes,
+        }
+    }
+
+    fn at(doc: &Document, cel: &str, frame: u32) -> Option<Self> {
+        doc.vector_at(cel, frame).map(|p| Self::of(&p))
+    }
+
+    fn draw(&self, before: Option<(&[Node], &Raster)>, size: (u32, u32)) -> Result<Drawn> {
+        Ok(Drawn {
+            cel: self.cel.clone(),
+            hash: self.hash,
+            state: self.state,
+            raster: redraw(&self.nodes, before, size)?,
+        })
+    }
+}
+
+fn draw_all(shapes: &[Shapes], size: (u32, u32)) -> Result<Vec<Drawn>> {
+    shapes.par_iter().map(|s| s.draw(None, size)).collect()
+}
+
 pub struct Preview<'a> {
     pub buffer: &'a StrokeBuffer,
     pub twin: Option<&'a StrokeBuffer>,
@@ -185,6 +234,7 @@ pub struct Scene {
     rasters: Rasters,
     cels: BTreeMap<String, CelData>,
     vector_hash: BTreeMap<String, u64>,
+    vector_state: BTreeMap<String, u64>,
     memo: std::collections::VecDeque<(String, u64, Raster)>,
     below: Raster,
     above: Raster,
@@ -235,7 +285,7 @@ pub struct FrameRequest {
     bundle: Bundle,
     rasters: Rasters,
     paint: Vec<(String, String)>,
-    vector: Vec<(String, u64, Vec<Node>)>,
+    vector: Vec<Shapes>,
     plan: Option<Plan>,
     brushes: BrushSet,
     disk: Option<std::path::PathBuf>,
@@ -275,13 +325,13 @@ pub struct FrameDone {
     pub image: FrameImage,
     rev: u64,
     paint: Vec<Loaded>,
-    vector: Vec<(String, u64, Raster)>,
+    vector: Vec<Drawn>,
 }
 
 impl FrameDone {
     pub fn loaded_bytes(&self) -> usize {
         self.paint.iter().map(|(_, r, _)| r.bytes()).sum::<usize>()
-            + self.vector.iter().map(|(_, _, r)| r.bytes()).sum::<usize>()
+            + self.vector.iter().map(|d| d.raster.bytes()).sum::<usize>()
     }
 }
 
@@ -518,13 +568,12 @@ impl FrameRequest {
                     .map(|l| (cel.clone(), l.raster))
             })
             .collect::<Result<_>>()?;
-        let vectors = self
-            .vector
-            .par_iter()
-            .map(|(cel, _, nodes)| rasterize_nodes(nodes, w, h).map(|r| (cel.clone(), r)))
-            .collect::<Result<Vec<_>>>()?;
-        rasters.extend(vectors);
-        let onions = self.plan.as_ref().map(|plan| onion::build(doc, plan, &rasters));
+        rasters.extend(draw_all(&self.vector, (w, h))?.into_iter().map(|d| (d.cel, d.raster)));
+        let onions = self
+            .plan
+            .as_ref()
+            .map(|plan| onion::build(doc, plan, &rasters))
+            .transpose()?;
         if !pictured {
             write_picture(
                 &dir,
@@ -565,19 +614,19 @@ impl FrameRequest {
                 load_paint(&self.bundle, layer, cel, &self.brushes).with_context(|| format!("cel {cel}"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let vector = self
-            .vector
-            .par_iter()
-            .map(|(cel, hash, nodes)| rasterize_nodes(nodes, w, h).map(|r| (cel.clone(), *hash, r)))
-            .collect::<Result<Vec<_>>>()?;
+        let vector = draw_all(&self.vector, (w, h))?;
         let mut rasters = self.rasters;
         paint.iter().for_each(|(id, raster, _)| {
             rasters.insert(id.clone(), raster.clone());
         });
-        vector.iter().for_each(|(id, _, raster)| {
-            rasters.insert(id.clone(), raster.clone());
+        vector.iter().for_each(|d| {
+            rasters.insert(d.cel.clone(), d.raster.clone());
         });
-        let onions = self.plan.as_ref().map(|plan| onion::build(doc, plan, &rasters));
+        let onions = self
+            .plan
+            .as_ref()
+            .map(|plan| onion::build(doc, plan, &rasters))
+            .transpose()?;
         let image = picture(doc, self.frame, self.key, self.level, &rasters, onions.as_ref())?;
         if let Some(dir) = self.disk.as_deref().filter(|_| start.elapsed() >= self.keep_after) {
             write_picture(dir, &image)?;
@@ -596,13 +645,13 @@ impl FrameRequest {
 pub struct FrameJob {
     bundle: Bundle,
     paint: Vec<(String, String)>,
-    vector: Vec<(String, u64, Vec<Node>)>,
+    vector: Vec<Shapes>,
     brushes: BrushSet,
 }
 
 pub struct LoadedFrame {
     paint: Vec<Loaded>,
-    vector: Vec<(String, u64, Raster)>,
+    vector: Vec<Drawn>,
 }
 
 pub struct CanvasRequest {
@@ -613,7 +662,7 @@ pub struct CanvasRequest {
     bundle: Bundle,
     rasters: Rasters,
     paint: Vec<(String, String)>,
-    vector: Vec<(String, u64, Vec<Node>)>,
+    vector: Vec<Shapes>,
     plan: Plan,
     onion: bool,
     lean: bool,
@@ -636,7 +685,7 @@ pub struct CanvasDone {
     rev: u64,
     landings: u64,
     paint: Vec<Loaded>,
-    vector: Vec<(String, u64, Raster)>,
+    vector: Vec<Drawn>,
     onions: Onions,
     caches: Option<(Raster, Raster)>,
     pub thumbs: Vec<(String, egui::ColorImage)>,
@@ -717,19 +766,15 @@ impl CanvasRequest {
             .iter_mut()
             .filter(|(id, _, _)| Some(id) != self.keep.as_ref())
             .for_each(|(_, _, data)| data.replay.drop_checkpoints());
-        let vector = self
-            .vector
-            .par_iter()
-            .map(|(cel, hash, nodes)| rasterize_nodes(nodes, w, h).map(|r| (cel.clone(), *hash, r)))
-            .collect::<Result<Vec<_>>>()?;
+        let vector = draw_all(&self.vector, (w, h))?;
         let mut rasters = self.rasters;
         paint.iter().for_each(|(id, raster, _)| {
             rasters.insert(id.clone(), raster.clone());
         });
-        vector.iter().for_each(|(id, _, raster)| {
-            rasters.insert(id.clone(), raster.clone());
+        vector.iter().for_each(|d| {
+            rasters.insert(d.cel.clone(), d.raster.clone());
         });
-        let onions = onion::build(doc, &self.plan, &rasters);
+        let onions = onion::build(doc, &self.plan, &rasters)?;
         let (caches, kept_thumbs) = match stored {
             Some(stored) => (Some((stored.below, stored.above)), Some(stored.thumbs)),
             None => (caches(doc, self.frame, &self.active, &rasters, &onions)?, None),
@@ -749,7 +794,7 @@ impl CanvasRequest {
             });
         }
         let bytes = paint.iter().map(|(_, r, _)| r.bytes()).sum::<usize>()
-            + vector.iter().map(|(_, _, r)| r.bytes()).sum::<usize>();
+            + vector.iter().map(|d| d.raster.bytes()).sum::<usize>();
         let thumbs = match (kept_thumbs, self.lean || bytes > crate::frames::HEAVY) {
             (Some(kept), _) => kept,
             (None, true) => thumbs_of(doc, self.frame, &rasters),
@@ -899,11 +944,7 @@ impl FrameJob {
                 load_paint(&self.bundle, layer, cel, &self.brushes).with_context(|| format!("cel {cel}"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let vector = self
-            .vector
-            .par_iter()
-            .map(|(cel, hash, nodes)| rasterize_nodes(nodes, w, h).map(|r| (cel.clone(), *hash, r)))
-            .collect::<Result<Vec<_>>>()?;
+        let vector = draw_all(&self.vector, (w, h))?;
         Ok(LoadedFrame { paint, vector })
     }
 }
@@ -963,11 +1004,9 @@ fn nodes_hash(nodes: &[Node]) -> u64 {
 }
 
 fn vector_cels(doc: &Document, frame: u32) -> Vec<(String, u64)> {
-    doc.all_layers()
-        .into_iter()
-        .filter(|l| l.kind() == Kind::Vector)
-        .filter_map(|l| l.content_at(frame))
-        .map(|c| (c.id.clone(), nodes_hash(&c.nodes)))
+    doc.vectors_at(frame)
+        .iter()
+        .map(|p| (p.cel.id.clone(), nodes_hash(&p.nodes())))
         .collect()
 }
 
@@ -1000,10 +1039,10 @@ fn drawings(doc: &Document) -> BTreeMap<String, (String, Kind)> {
         .collect()
 }
 
-fn nodes_of(doc: &Document, cel: &str) -> Vec<Node> {
-    match doc.locate(cel) {
-        Some(Loc::Cel(path, c)) => doc.layer_at(&path).cels()[c].nodes.clone(),
-        _ => Vec::new(),
+fn vector_cels_in(layer: &Layer) -> Vec<String> {
+    match layer.kind() {
+        Kind::Vector => layer.cels().iter().map(|c| c.id.clone()).collect(),
+        _ => layer.children().iter().flat_map(vector_cels_in).collect(),
     }
 }
 
@@ -1054,9 +1093,10 @@ fn split<'a>(doc: &Document, layers: &'a [Layer], path: &[usize]) -> Option<Spli
     let mut below: Vec<&Layer> = layers[..i].iter().collect();
     let mut above: Vec<&Layer> = layers[i + 1..].iter().collect();
     if rest.is_empty() {
-        return Some((below, above, alone(layers, i)));
+        return Some((below, above, alone(layers, i) && target.keys.is_empty()));
     }
     let through = target.visible
+        && target.keys.is_empty()
         && target.opacity >= 1.0
         && target.blend == Blend::Normal
         && doc.effects_of(target).is_empty()
@@ -1067,6 +1107,19 @@ fn split<'a>(doc: &Document, layers: &'a [Layer], path: &[usize]) -> Option<Spli
     below.extend(inner_below);
     above = inner_above.into_iter().chain(above).collect();
     Some((below, above, through && inner && !joins))
+}
+
+pub(crate) fn shown_tiles(
+    doc: &Document,
+    frame: u32,
+    path: &[usize],
+    tiles: impl IntoIterator<Item = usize>,
+) -> Vec<usize> {
+    let size = |v: u32| (v as usize).div_ceil(TILE);
+    match Moved::at(doc, path, frame) {
+        Some(moved) => moved.tiles(tiles, size(doc.canvas.width), size(doc.canvas.height)),
+        None => tiles.into_iter().collect(),
+    }
 }
 
 fn occupied(raster: Option<&Raster>) -> impl Iterator<Item = usize> + '_ {
@@ -1091,6 +1144,7 @@ impl Scene {
             rasters: Rasters::new(),
             cels: BTreeMap::new(),
             vector_hash: BTreeMap::new(),
+            vector_state: BTreeMap::new(),
             memo: std::collections::VecDeque::new(),
             below: Raster::new(w, h),
             above: Raster::new(w, h),
@@ -1128,18 +1182,17 @@ impl Scene {
             .par_iter()
             .map(|(layer, cel)| load_paint(&bundle, layer, cel, brushes).with_context(|| format!("cel {cel}")))
             .collect::<Result<Vec<_>>>()?;
-        let vectors = vector_cels(&bundle.doc, frame);
-        let rasterized = vectors
-            .par_iter()
-            .map(|(cel, _)| rasterize_nodes(&nodes_of(&bundle.doc, cel), w, h).map(|r| (cel.clone(), r)))
-            .collect::<Result<Vec<_>>>()?;
+        let shapes: Vec<Shapes> = bundle.doc.vectors_at(frame).iter().map(Shapes::of).collect();
+        let vectors = draw_all(&shapes, (w, h))?;
         let mut rasters = Rasters::new();
         let mut cels = BTreeMap::new();
         paint.into_iter().for_each(|(id, raster, data)| {
             rasters.insert(id.clone(), raster);
             cels.insert(id, data);
         });
-        rasters.extend(rasterized);
+        let vector_hash = vectors.iter().map(|d| (d.cel.clone(), d.hash)).collect();
+        let vector_state = vectors.iter().map(|d| (d.cel.clone(), d.state)).collect();
+        rasters.extend(vectors.into_iter().map(|d| (d.cel, d.raster)));
         let mut scene = Self {
             keep_after: klad_brush::cache::SLOW,
             lean: false,
@@ -1148,7 +1201,8 @@ impl Scene {
             frame,
             rasters,
             cels,
-            vector_hash: vectors.into_iter().collect(),
+            vector_hash,
+            vector_state,
             memo: std::collections::VecDeque::new(),
             below: Raster::new(w, h),
             above: Raster::new(w, h),
@@ -1249,6 +1303,16 @@ impl Scene {
 
     pub fn marks_of(&self, cel: &str) -> &[Mark] {
         self.cels.get(cel).map_or(&[], |d| d.marks())
+    }
+
+    pub fn onto_active(&self, at: (f32, f32)) -> (f32, f32) {
+        Moved::at(&self.bundle.doc, &self.active, self.frame)
+            .and_then(|moved| moved.back(at))
+            .unwrap_or(at)
+    }
+
+    fn shown_from(&self, path: &[usize], tiles: impl IntoIterator<Item = usize>) -> Vec<usize> {
+        shown_tiles(&self.bundle.doc, self.frame, path, tiles)
     }
 
     pub fn active_raster(&self) -> Option<&Raster> {
@@ -1368,7 +1432,7 @@ impl Scene {
             .iter()
             .map(|(_, c)| c)
             .filter(|c| self.has_pixels(c))
-            .chain(vector.iter().filter(|c| self.vector_loaded(c)))
+            .chain(vector.iter().filter(|n| self.vector_loaded(n)).map(|n| &n.cel))
             .filter_map(|c| self.rasters.get(c).map(|r| (c.clone(), r.clone())))
             .collect();
         CanvasRequest {
@@ -1386,11 +1450,8 @@ impl Scene {
             paint: paint.into_iter().filter(|(_, c)| !self.has_pixels(c)).collect(),
             vector: vector
                 .into_iter()
-                .filter(|c| !self.vector_loaded(c))
-                .map(|c| {
-                    let nodes = nodes_of(doc, &c);
-                    (c, nodes_hash(&nodes), nodes)
-                })
+                .filter(|n| !self.vector_loaded(n))
+                .filter_map(|n| Shapes::at(doc, &n.cel, n.frame))
                 .collect(),
             plan,
             onion: self.onion_on,
@@ -1533,7 +1594,9 @@ impl Scene {
         let (cols, rows) = (self.cols(), self.rows());
         let doc = &self.bundle.doc;
         let near = self.active_reach();
-        let tiles: Vec<usize> = dilate(stroke, near, cols, rows)
+        let moved = Moved::at(doc, &self.active, self.frame).is_some();
+        let stroke = self.shown_from(&self.active, stroke.iter().copied());
+        let tiles: Vec<usize> = dilate(&stroke, near, cols, rows)
             .into_iter()
             .chain(dilate(other, effect_reach(doc, &doc.layers), cols, rows))
             .collect::<BTreeSet<_>>()
@@ -1541,22 +1604,25 @@ impl Scene {
             .collect();
         let cel = self.active_cel();
         let owns: SwapTiles = match (preview, cel.as_deref()) {
-            (Some(p), Some(c)) => dilate(&tiles, near, cols, rows)
-                .into_par_iter()
-                .filter(|i| p.buffer.coverage(*i).is_some() || p.twin.is_some_and(|t| t.coverage(*i).is_some()))
-                .map(|i| {
-                    let mut tile = self
-                        .rasters
-                        .get(c)
-                        .and_then(|r| r.at(i))
-                        .map_or_else(|| vec![f16::ZERO; TILE_PX * 4], <[f16]>::to_vec);
-                    klad_brush::land_tile(&mut tile, p.buffer, i, p.color, p.opacity, p.blend);
-                    if let Some(twin) = p.twin.filter(|t| t.coverage(i).is_some()) {
-                        klad_brush::land_tile(&mut tile, twin, i, p.color, p.opacity, p.blend);
-                    }
-                    (i, Some(tile))
-                })
-                .collect(),
+            (Some(p), Some(c)) => match moved {
+                true => self.all_tiles(),
+                false => dilate(&tiles, near, cols, rows),
+            }
+            .into_par_iter()
+            .filter(|i| p.buffer.coverage(*i).is_some() || p.twin.is_some_and(|t| t.coverage(*i).is_some()))
+            .map(|i| {
+                let mut tile = self
+                    .rasters
+                    .get(c)
+                    .and_then(|r| r.at(i))
+                    .map_or_else(|| vec![f16::ZERO; TILE_PX * 4], <[f16]>::to_vec);
+                klad_brush::land_tile(&mut tile, p.buffer, i, p.color, p.opacity, p.blend);
+                if let Some(twin) = p.twin.filter(|t| t.coverage(i).is_some()) {
+                    klad_brush::land_tile(&mut tile, twin, i, p.color, p.opacity, p.blend);
+                }
+                (i, Some(tile))
+            })
+            .collect(),
             _ => SwapTiles::new(),
         };
         let split = self.fast.then(|| fast_split(doc, &self.active)).flatten();
@@ -1633,37 +1699,28 @@ impl Scene {
         let Some(Loc::Layer(path)) = self.bundle.doc.locate(&layer.id) else {
             return Err(crate::report::bug(format!("layer {} is not in the scene", layer.id)));
         };
-        let before: BTreeMap<String, Vec<Node>> = self
-            .bundle
-            .doc
-            .layer_at(&path)
-            .cels()
-            .iter()
-            .map(|c| (c.id.clone(), c.nodes.clone()))
-            .collect();
         let size = (self.bundle.doc.canvas.width, self.bundle.doc.canvas.height);
-        let changed: Vec<(String, Vec<Node>)> = layer
-            .cels()
-            .iter()
-            .filter(|c| self.rasters.contains_key(&c.id))
-            .filter(|c| {
-                before
-                    .get(&c.id)
-                    .is_some_and(|old| nodes_hash(old) != nodes_hash(&c.nodes))
-            })
-            .map(|c| (c.id.clone(), c.nodes.clone()))
-            .collect();
+        let shapes = |scene: &Self| -> Vec<Shapes> {
+            let doc = &scene.bundle.doc;
+            vector_cels_in(doc.layer_at(&path))
+                .iter()
+                .filter(|cel| scene.rasters.contains_key(*cel))
+                .filter_map(|cel| Shapes::at(doc, cel, scene.frame))
+                .collect()
+        };
+        let before: BTreeMap<String, Shapes> = shapes(self).into_iter().map(|s| (s.cel.clone(), s)).collect();
         *self.bundle.doc.layer_at_mut(&path) = layer;
         let mut dirty = BTreeSet::new();
-        changed.into_iter().try_for_each(|(cel, nodes)| {
-            let old = before.get(&cel).map(Vec::as_slice).unwrap_or_default();
+        shapes(self).into_iter().try_for_each(|new| {
+            let Some(old) = before.get(&new.cel).filter(|old| old.hash != new.hash) else {
+                return Ok(());
+            };
             let drawn = self
                 .rasters
-                .get(&cel)
-                .filter(|_| self.vector_hash.get(&cel) == Some(&nodes_hash(old)));
-            let raster = redraw(&nodes, drawn.map(|r| (old, r)), size)?;
-            self.swap_vector(cel.clone(), raster, &mut dirty);
-            self.vector_hash.insert(cel, nodes_hash(&nodes));
+                .get(&new.cel)
+                .filter(|_| self.vector_hash.get(&new.cel) == Some(&old.hash));
+            let fresh = new.draw(drawn.map(|r| (&old.nodes[..], r)), size)?;
+            self.swap_vector(fresh, &mut dirty);
             Ok::<_, anyhow::Error>(())
         })?;
         self.rebuild_caches(None)
@@ -1797,7 +1854,8 @@ impl Scene {
             .cels
             .get_mut(&cel)
             .ok_or_else(|| crate::report::bug(format!("drawing {cel} has no strokes")))?;
-        landed.extend(data.replay.commit_stroke(raster, stroke, buffer, blend, def));
+        let own = data.replay.commit_stroke(raster, stroke, buffer, blend, def);
+        landed.extend(self.shown_from(&self.active, own));
         Ok(landed)
     }
 
@@ -1814,7 +1872,8 @@ impl Scene {
             .cels
             .get_mut(&cel)
             .ok_or_else(|| crate::report::bug(format!("drawing {cel} has no strokes")))?;
-        landed.extend(data.replay.paint(raster, Mark::Fill(fill), brushes)?);
+        let own = data.replay.paint(raster, Mark::Fill(fill), brushes)?;
+        landed.extend(self.shown_from(&self.active, own));
         Ok(landed)
     }
 
@@ -1916,7 +1975,7 @@ impl Scene {
         onion::plan(&self.bundle.doc, frame, &self.onion_layers(), &self.onion)
     }
 
-    fn needs(&self, frame: u32, plan: Option<&Plan>) -> (Vec<(String, String)>, Vec<String>) {
+    fn needs(&self, frame: u32, plan: Option<&Plan>) -> (Vec<(String, String)>, Vec<Need>) {
         let doc = &self.bundle.doc;
         let ghosts = plan.map_or(Vec::new(), |p| onion::needed(doc, p));
         let paint: BTreeSet<(String, String)> = paint_cels(doc, frame)
@@ -1928,26 +1987,35 @@ impl Scene {
                     .map(|(l, c, _)| (l.clone(), c.clone())),
             )
             .collect();
-        let vector: BTreeSet<String> = vector_ids(doc, frame)
+        let behind = plan
             .into_iter()
-            .chain(
-                ghosts
-                    .iter()
-                    .filter(|(_, _, k)| *k == Kind::Vector)
-                    .map(|(_, c, _)| c.clone()),
-            )
+            .flatten()
+            .flat_map(|(_, ghosts)| ghosts)
+            .filter_map(|g| doc.vector_at(&g.cel, g.frame).map(|p| (g.frame, p)));
+        let vector: BTreeMap<String, Need> = behind
+            .chain(doc.vectors_at(frame).into_iter().map(|p| (frame, p)))
+            .map(|(frame, p)| {
+                let need = Need {
+                    cel: p.cel.id.clone(),
+                    frame,
+                    state: p.state(),
+                };
+                (need.cel.clone(), need)
+            })
             .collect();
-        (paint.into_iter().collect(), vector.into_iter().collect())
+        (paint.into_iter().collect(), vector.into_values().collect())
     }
 
-    fn vector_loaded(&self, cel: &str) -> bool {
-        self.vector_hash.contains_key(cel) && self.rasters.contains_key(cel)
+    fn vector_loaded(&self, need: &Need) -> bool {
+        self.vector_hash.contains_key(&need.cel)
+            && self.vector_state.get(&need.cel) == Some(&need.state)
+            && self.rasters.contains_key(&need.cel)
     }
 
     pub fn has_frame(&self, frame: u32) -> bool {
         let plan = self.onion_on.then(|| self.onion_plan(frame));
         let (paint, vector) = self.needs(frame, plan.as_ref());
-        paint.iter().all(|(_, c)| self.has_pixels(c)) && vector.iter().all(|c| self.vector_loaded(c))
+        paint.iter().all(|(_, c)| self.has_pixels(c)) && vector.iter().all(|n| self.vector_loaded(n))
     }
 
     pub fn frame_job(&self, frame: u32, brushes: &BrushSet) -> Option<FrameJob> {
@@ -1968,17 +2036,14 @@ impl Scene {
             paint: paint.into_iter().filter(|(_, c)| !self.cels.contains_key(c)).collect(),
             vector: vector
                 .into_iter()
-                .filter(|c| !self.vector_loaded(c))
-                .map(|c| {
-                    let nodes = nodes_of(doc, &c);
-                    (c, nodes_hash(&nodes), nodes)
-                })
+                .filter(|n| !self.vector_loaded(n))
+                .filter_map(|n| Shapes::at(doc, &n.cel, n.frame))
                 .collect(),
             brushes: brushes.clone(),
         })
     }
 
-    fn take_loaded(&mut self, paint: Vec<Loaded>, vector: Vec<(String, u64, Raster)>) {
+    fn take_loaded(&mut self, paint: Vec<Loaded>, vector: Vec<Drawn>) {
         paint.into_iter().for_each(|(id, raster, data)| {
             if self.cels.get(&id).is_some_and(|d| d.redraw.is_some()) {
                 return;
@@ -1988,12 +2053,27 @@ impl Scene {
                 self.cels.insert(id, data);
             }
         });
-        vector.into_iter().for_each(|(cel, hash, raster)| {
-            if !self.vector_loaded(&cel) {
-                self.rasters.insert(cel.clone(), raster);
-                self.vector_hash.insert(cel, hash);
-            }
-        });
+        if vector.is_empty() {
+            return;
+        }
+        let plan = self.onion_plan(self.frame);
+        let shown: BTreeMap<String, u64> = self
+            .needs(self.frame, Some(&plan))
+            .1
+            .into_iter()
+            .map(|n| (n.cel, n.state))
+            .collect();
+        vector
+            .into_iter()
+            .filter(|d| shown.get(&d.cel).is_none_or(|state| *state == d.state))
+            .filter(|d| self.vector_state.get(&d.cel) != Some(&d.state) || !self.rasters.contains_key(&d.cel))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .for_each(|d| {
+                self.rasters.insert(d.cel.clone(), d.raster);
+                self.vector_hash.insert(d.cel.clone(), d.hash);
+                self.vector_state.insert(d.cel, d.state);
+            });
     }
 
     #[cfg(test)]
@@ -2022,17 +2102,17 @@ impl Scene {
 
     pub fn refresh(&mut self, brushes: &BrushSet) -> Result<()> {
         self.load_missing(brushes)?;
-        self.build_onions();
+        self.build_onions()?;
         self.rebuild_caches(None)
     }
 
-    fn build_onions(&mut self) -> Vec<usize> {
+    fn build_onions(&mut self) -> Result<Vec<usize>> {
         let plan = self.onion_plan(self.frame);
         let key = onion::plan_hash(&plan, |cel| self.loaded_version(cel));
         if key == self.onion_key {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let fresh = onion::build(&self.bundle.doc, &plan, &self.rasters);
+        let fresh = onion::build(&self.bundle.doc, &plan, &self.rasters)?;
         let dirty: BTreeSet<usize> = self
             .onions
             .values()
@@ -2041,13 +2121,13 @@ impl Scene {
             .collect();
         self.onions = fresh;
         self.onion_key = key;
-        dirty.into_iter().collect()
+        Ok(dirty.into_iter().collect())
     }
 
     #[cfg(test)]
     pub fn refresh_onions(&mut self, brushes: &BrushSet) -> Result<Vec<usize>> {
         self.load_missing(brushes)?;
-        let dirty = self.build_onions();
+        let dirty = self.build_onions()?;
         if !dirty.is_empty() {
             self.rebuild_caches(Some(&dirty))?;
         }
@@ -2080,10 +2160,10 @@ impl Scene {
         hash
     }
 
-    fn vector_version(&self, cel: &str) -> u64 {
-        match self.vector_loaded(cel) {
-            true => self.vector_hash[cel],
-            false => nodes_hash(&nodes_of(&self.bundle.doc, cel)),
+    fn vector_version(&self, need: &Need) -> u64 {
+        match self.vector_loaded(need) {
+            true => self.vector_hash[&need.cel],
+            false => Shapes::at(&self.bundle.doc, &need.cel, need.frame).map_or(0, |s| s.hash),
         }
     }
 
@@ -2094,7 +2174,7 @@ impl Scene {
             .iter()
             .map(|(layer, cel)| (cel.clone(), self.paint_version(layer, cel)))
             .collect();
-        versions.extend(vector.iter().map(|cel| (cel.clone(), self.vector_version(cel))));
+        versions.extend(vector.iter().map(|n| (n.cel.clone(), self.vector_version(n))));
         let mut hash = fnv(FNV_OFFSET, &structure(&self.bundle.doc, frame).to_le_bytes());
         hash = versions
             .iter()
@@ -2120,7 +2200,7 @@ impl Scene {
             .iter()
             .map(|(_, c)| c)
             .filter(|c| self.cels.contains_key(*c))
-            .chain(vector.iter().filter(|c| self.vector_loaded(c)))
+            .chain(vector.iter().filter(|n| self.vector_loaded(n)).map(|n| &n.cel))
             .filter_map(|c| self.rasters.get(c).map(|r| (c.clone(), r.clone())))
             .collect();
         FrameRequest {
@@ -2138,11 +2218,8 @@ impl Scene {
             paint: paint.into_iter().filter(|(_, c)| !self.cels.contains_key(c)).collect(),
             vector: vector
                 .into_iter()
-                .filter(|c| !self.vector_loaded(c))
-                .map(|c| {
-                    let nodes = nodes_of(doc, &c);
-                    (c, nodes_hash(&nodes), nodes)
-                })
+                .filter(|n| !self.vector_loaded(n))
+                .filter_map(|n| Shapes::at(doc, &n.cel, n.frame))
                 .collect(),
             plan,
             brushes: brushes.clone(),
@@ -2172,10 +2249,7 @@ impl Scene {
             paint,
             vector: vector
                 .into_iter()
-                .map(|c| {
-                    let nodes = nodes_of(doc, &c);
-                    (c, nodes_hash(&nodes), nodes)
-                })
+                .filter_map(|n| Shapes::at(doc, &n.cel, n.frame))
                 .collect(),
             plan,
             brushes: brushes.clone(),
@@ -2254,6 +2328,7 @@ impl Scene {
             }
             (raster, _) => raster,
         };
+        self.vector_state.remove(cel);
         self.used.remove(cel);
         (raster, self.cels.remove(cel))
     }
@@ -2362,25 +2437,28 @@ impl Scene {
             .iter()
             .try_for_each(|(layer, cel)| self.sync_paint(layer, cel, brushes, &mut dirty))?;
         let current = self.current();
-        let doc = &self.bundle.doc;
-        let changed: Vec<(String, u64)> = cels
+        let changed: Vec<Shapes> = cels
             .iter()
             .filter(|cel| self.vector_hash.contains_key(*cel) && current.contains(*cel))
-            .map(|cel| (cel.clone(), nodes_hash(&nodes_of(doc, cel))))
-            .filter(|(cel, hash)| self.vector_hash.get(cel) != Some(hash))
+            .filter_map(|cel| Shapes::at(&self.bundle.doc, cel, self.frame))
+            .filter(|s| self.vector_hash.get(&s.cel) != Some(&s.hash))
             .collect();
-        changed.into_iter().try_for_each(|(cel, hash)| {
-            let raster = match self.recall(&cel, hash) {
-                Some(raster) => raster,
-                None => rasterize_nodes(&nodes_of(&self.bundle.doc, &cel), w, h)?,
+        changed.into_iter().try_for_each(|shapes| {
+            let fresh = match self.recall(&shapes.cel, shapes.hash) {
+                Some(raster) => Drawn {
+                    cel: shapes.cel,
+                    hash: shapes.hash,
+                    state: shapes.state,
+                    raster,
+                },
+                None => shapes.draw(None, (w, h))?,
             };
-            self.swap_vector(cel.clone(), raster, &mut dirty);
-            self.vector_hash.insert(cel, hash);
+            self.swap_vector(fresh, &mut dirty);
             Ok::<_, anyhow::Error>(())
         })?;
         self.forget_stale(&wanted, None, Some(cels));
         self.load_missing(brushes)?;
-        dirty.extend(self.build_onions());
+        dirty.extend(self.build_onions()?);
         let dirty: Vec<usize> = dirty.into_iter().collect();
         self.rebuild_caches(Some(&dirty))?;
         Ok(dirty)
@@ -2455,14 +2533,15 @@ impl Scene {
         self.memo.remove(at).map(|(_, _, r)| r)
     }
 
-    fn swap_vector(&mut self, cel: String, raster: Raster, dirty: &mut BTreeSet<usize>) {
-        match self.rasters.get(&cel) {
-            Some(old) => dirty.extend(old.differs(&raster)),
-            None => dirty.extend(occupied(Some(&raster))),
+    fn swap_vector(&mut self, fresh: Drawn, dirty: &mut BTreeSet<usize>) {
+        match self.rasters.get(&fresh.cel) {
+            Some(old) => dirty.extend(old.differs(&fresh.raster)),
+            None => dirty.extend(occupied(Some(&fresh.raster))),
         }
-        let previous = self.vector_hash.get(&cel).copied();
-        if let (Some(hash), Some(old)) = (previous, self.rasters.insert(cel.clone(), raster)) {
-            self.retire(&cel, hash, old);
+        let previous = self.vector_hash.insert(fresh.cel.clone(), fresh.hash);
+        self.vector_state.insert(fresh.cel.clone(), fresh.state);
+        if let (Some(hash), Some(old)) = (previous, self.rasters.insert(fresh.cel.clone(), fresh.raster)) {
+            self.retire(&fresh.cel, hash, old);
         }
     }
 
@@ -2481,8 +2560,15 @@ impl Scene {
         self.bundle.stamp("editor")?;
         let (cel, hash, raster) = rendered;
         let mut extra = BTreeSet::new();
-        self.swap_vector(cel.clone(), raster, &mut extra);
-        self.vector_hash.insert(cel, hash);
+        if let Some(shapes) = Shapes::at(&self.bundle.doc, &cel, self.frame).filter(|s| s.hash == hash) {
+            let fresh = Drawn {
+                cel,
+                hash,
+                state: shapes.state,
+                raster,
+            };
+            self.swap_vector(fresh, &mut extra);
+        }
         let dirty = self.sync(&old, brushes)?;
         if dirty.len() == self.all_tiles().len() {
             return Ok(dirty);
@@ -2545,7 +2631,7 @@ impl Scene {
         })
     }
 
-    fn vector_cels_since(&self, old: &Document) -> Vec<(String, u64)> {
+    fn vectors_since(&self, old: &Document) -> Vec<Shapes> {
         let before: BTreeMap<&str, &Vec<Node>> = old
             .all_layers()
             .into_iter()
@@ -2555,22 +2641,34 @@ impl Scene {
             .collect();
         self.bundle
             .doc
-            .all_layers()
-            .into_iter()
-            .filter(|l| l.kind() == Kind::Vector)
-            .filter_map(|l| l.content_at(self.frame))
-            .map(|c| {
-                let known = self
-                    .vector_hash
-                    .get(&c.id)
-                    .filter(|_| before.get(c.id.as_str()) == Some(&&c.nodes));
-                let hash = known.copied().unwrap_or_else(|| nodes_hash(&c.nodes));
-                (c.id.clone(), hash)
+            .vectors_at(self.frame)
+            .iter()
+            .filter(|p| {
+                let id = &p.cel.id;
+                !self.vector_hash.contains_key(id)
+                    || self.vector_state.get(id) != Some(&p.state())
+                    || before.get(id.as_str()) != Some(&&p.cel.nodes)
             })
+            .map(Shapes::of)
+            .filter(|s| self.vector_hash.get(&s.cel) != Some(&s.hash))
             .collect()
     }
 
     fn sync_paint(&mut self, layer: &str, cel: &str, brushes: &BrushSet, dirty: &mut BTreeSet<usize>) -> Result<()> {
+        let mut own = BTreeSet::new();
+        self.sync_own(layer, cel, brushes, &mut own)?;
+        dirty.extend(self.shown_of(layer, own));
+        Ok(())
+    }
+
+    fn shown_of(&self, layer: &str, tiles: impl IntoIterator<Item = usize>) -> Vec<usize> {
+        match self.bundle.doc.locate(layer) {
+            Some(Loc::Layer(path)) => self.shown_from(&path, tiles),
+            _ => tiles.into_iter().collect(),
+        }
+    }
+
+    fn sync_own(&mut self, layer: &str, cel: &str, brushes: &BrushSet, dirty: &mut BTreeSet<usize>) -> Result<()> {
         let (w, h) = self.size();
         let bytes = self.bundle.cel_bytes(layer, cel).unwrap_or_default();
         let hash = fnv(FNV_OFFSET, &bytes);
@@ -2744,7 +2842,7 @@ impl Scene {
         };
         let (replay, fresh, tiles) = done?;
         (data.replay, *raster, data.file_hash) = (replay, fresh, redraw.target);
-        dirty.extend(tiles);
+        dirty.extend(self.shown_of(&redraw.layer, tiles));
         self.landings += 1;
         self.sync_paint(&redraw.layer, cel, &redraw.brushes, dirty)?;
         Ok(true)
@@ -2790,37 +2888,37 @@ impl Scene {
         wanted
             .iter()
             .try_for_each(|(layer, cel)| self.sync_paint(layer, cel, brushes, &mut dirty))?;
-        let vectors = self.vector_cels_since(old);
-        let changed: Vec<(String, u64)> = vectors
-            .iter()
-            .filter(|(cel, hash)| self.vector_hash.get(cel) != Some(hash))
-            .cloned()
-            .collect();
+        let changed = self.vectors_since(old);
         let vectors_changed = !changed.is_empty();
         let (recalled, missing): (Vec<_>, Vec<_>) = changed
-            .iter()
-            .map(|(cel, hash)| (cel.clone(), self.recall(cel, *hash)))
-            .partition(|(_, raster)| raster.is_some());
-        let doc = &self.bundle.doc;
+            .into_iter()
+            .map(|s| (self.recall(&s.cel, s.hash), s))
+            .partition(|(raster, _)| raster.is_some());
         let fresh = missing
             .par_iter()
-            .map(|(cel, _)| {
-                let before = nodes_of(old, cel);
-                let drawn = self
-                    .rasters
-                    .get(cel)
-                    .filter(|_| self.vector_hash.get(cel) == Some(&nodes_hash(&before)));
-                redraw(&nodes_of(doc, cel), drawn.map(|r| (&before[..], r)), (w, h)).map(|r| (cel.clone(), r))
+            .map(|(_, shapes)| {
+                let before = Shapes::at(old, &shapes.cel, self.frame);
+                let drawn = before.as_ref().and_then(|b| {
+                    self.rasters
+                        .get(&b.cel)
+                        .filter(|_| self.vector_hash.get(&b.cel) == Some(&b.hash))
+                        .map(|r| (&b.nodes[..], r))
+                });
+                shapes.draw(drawn, (w, h))
             })
             .collect::<Result<Vec<_>>>()?;
         recalled
             .into_iter()
-            .filter_map(|(cel, raster)| raster.map(|r| (cel, r)))
+            .filter_map(|(raster, s)| {
+                raster.map(|raster| Drawn {
+                    cel: s.cel,
+                    hash: s.hash,
+                    state: s.state,
+                    raster,
+                })
+            })
             .chain(fresh)
-            .for_each(|(cel, raster)| self.swap_vector(cel, raster, &mut dirty));
-        vectors.into_iter().for_each(|(cel, hash)| {
-            self.vector_hash.insert(cel, hash);
-        });
+            .for_each(|drawn| self.swap_vector(drawn, &mut dirty));
         self.forget_stale(&wanted, Some(old), None);
         self.trim();
         self.active = active_id
@@ -2830,7 +2928,7 @@ impl Scene {
             })
             .unwrap_or_else(|| self.default_active());
         self.load_missing(brushes)?;
-        let ghosts = self.build_onions();
+        let ghosts = self.build_onions()?;
         let others = vectors_changed || !ghosts.is_empty();
         dirty.extend(ghosts);
         if moved || structure(old, self.frame) != structure(&self.bundle.doc, self.frame) {
@@ -3528,8 +3626,8 @@ mod tests {
                 made.paint.iter().for_each(|(l, c)| {
                     all.insert(c.clone(), load_paint(&made.bundle, l, c, &brushes).unwrap().1);
                 });
-                made.vector.iter().for_each(|(c, _, nodes)| {
-                    all.insert(c.clone(), rasterize_nodes(nodes, 600, 300).unwrap());
+                made.vector.iter().for_each(|v| {
+                    all.insert(v.cel.clone(), rasterize_nodes(&v.nodes, 600, 300).unwrap());
                 });
                 all
             },
@@ -3955,6 +4053,276 @@ mod tests {
             });
     }
 
+    const KEYED: &str = r##"{"op":"add","layer":{"id":"far","kind":"vector"}}
+{"op":"add","node":{"id":"wall","type":"rect","x":600,"y":20,"w":400,"h":180,"fill":"#c0402a"},"in":"far"}
+{"op":"key","id":"far","frame":0,"x":-300}
+{"op":"key","id":"far","frame":4,"x":-420,"y":30}
+{"op":"add","layer":{"id":"near","kind":"vector"}}
+{"op":"add","node":{"id":"ball","type":"ellipse","cx":60,"cy":60,"rx":40,"ry":30,"fill":"#2a60c0"},"in":"near"}
+{"op":"key","id":"ball","frame":0,"x":120,"rotate":10}
+{"op":"key","id":"ball","frame":4,"x":380,"y":120,"rotate":70,"sx":1.6,"opacity":0.5}
+{"op":"add","layer":{"id":"g","kind":"group"}}
+{"op":"add","layer":{"id":"in","kind":"vector"},"in":"g"}
+{"op":"add","node":{"id":"leaf","type":"path","d":"M-200 250 L700 220 L700 420 L-200 420 Z","fill":"#3a8a4a"},"in":"in"}
+{"op":"key","id":"in","frame":0,"rotate":0}
+{"op":"key","id":"in","frame":4,"rotate":12}
+{"op":"add","layer":{"id":"p","kind":"paint"},"in":"g"}
+{"op":"stroke","layer":"p","path":"M80 80 L420 220","size":22,"color":"#101010"}
+{"op":"key","id":"g","frame":0,"sx":1,"sy":1}
+{"op":"key","id":"g","frame":4,"sx":0.8,"sy":0.8,"x":-20}
+{"op":"add","layer":{"id":"q","kind":"paint"}}
+{"op":"stroke","layer":"q","path":"M60 200 L300 200","size":16,"color":"#8020a0"}
+{"op":"key","id":"q","frame":0,"y":-60,"opacity":1}
+{"op":"key","id":"q","frame":4,"x":180,"y":40,"opacity":0.4}"##;
+
+    fn keyed(name: &str, extra: &str) -> (std::path::PathBuf, BrushSet) {
+        let dir = std::env::temp_dir().join(format!("draw-scene-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut doc = Document::new(600, 300);
+        doc.canvas.background = Some("#ffffff".into());
+        doc.timeline.frames = 5;
+        let mut bundle = Bundle::create(&dir, doc).unwrap();
+        [KEYED, extra]
+            .iter()
+            .filter(|ops| !ops.is_empty())
+            .for_each(|ops| drop(bundle.apply(&klad_core::ops::parse_lines(ops).unwrap()).unwrap()));
+        (dir, BrushSet::presets())
+    }
+
+    fn path_of(scene: &Scene, id: &str) -> Vec<usize> {
+        match scene.bundle.doc.locate(id) {
+            Some(Loc::Layer(path)) => path,
+            _ => panic!("no layer {id}"),
+        }
+    }
+
+    fn exported(scene: &Scene) -> klad_render::Frame {
+        let paint: Rasters = scene
+            .cels
+            .keys()
+            .filter_map(|c| scene.rasters.get(c).map(|r| (c.clone(), r.clone())))
+            .collect();
+        compose(&scene.bundle.doc, scene.frame, &paint, View::scaled(1.0)).unwrap()
+    }
+
+    fn apart(scene: &Scene) -> usize {
+        let full = exported(scene);
+        let tiles = scene.compose(&scene.all_tiles(), None).unwrap();
+        (0..300usize)
+            .step_by(3)
+            .flat_map(|y| (0..600usize).step_by(3).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let tile = &tiles[(y / TILE) * scene.cols() + x / TILE].1;
+                let at = ((y % TILE) * TILE + x % TILE) * 4;
+                let reference = full.pixel(x as u32, y as u32);
+                (0..3).any(|c| ((tile[at + c].to_f32() * 255.0).round() as u8).abs_diff(reference[c]) > 6)
+            })
+            .count()
+    }
+
+    fn matches_the_export(scene: &Scene, when: &str) {
+        let off = apart(scene);
+        assert!(
+            off < 20,
+            "{when}, frame {}: {off} of 20000 points differ from the export",
+            scene.frame
+        );
+    }
+
+    #[test]
+    fn keyed_layers_groups_and_shapes_show_where_the_export_puts_them() {
+        let (dir, brushes) = keyed("keyed-places", "");
+        ["far", "near", "in", "p", "q"].iter().for_each(|active| {
+            let mut scene = Scene::open(&dir).unwrap();
+            let path = path_of(&scene, active);
+            scene.set_active(path).unwrap();
+            matches_the_export(&scene, &format!("{active} active on open"));
+            [3, 1, 4, 0, 2].iter().for_each(|&frame| {
+                scene.set_frame(frame, &brushes).unwrap();
+                matches_the_export(&scene, &format!("{active} active after a step"));
+            });
+        });
+        let scene = Scene::open(&dir).unwrap();
+        let wall = exported(&scene).pixel(420, 60);
+        assert_eq!(wall[..3], [0xc0, 0x40, 0x2a], "what waits past the edge is drawn whole");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn edits_on_keyed_drawings_stay_with_the_export() {
+        let (dir, brushes) = keyed("keyed-edits", "");
+        let mut scene = Scene::open(&dir).unwrap();
+        let path = path_of(&scene, "p");
+        scene.set_active(path).unwrap();
+        scene.set_frame(2, &brushes).unwrap();
+        [
+            r##"{"op":"set","id":"wall","fill":"#208080"}"##,
+            r#"{"op":"set","id":"leaf","transform.y":-40}"#,
+            r#"{"op":"key","id":"far","frame":2,"x":-500}"#,
+            r#"{"op":"key","id":"ball","frame":2,"x":10}"#,
+            r#"{"op":"key","id":"g","frame":2,"x":60,"rotate":-8}"#,
+            r##"{"op":"stroke","layer":"p","path":"M20 40 L560 60","size":18,"color":"#c08000"}"##,
+            r##"{"op":"stroke","layer":"q","path":"M20 140 L360 90","size":18,"color":"#00a0c0"}"##,
+        ]
+        .iter()
+        .for_each(|line| {
+            let before: Vec<(usize, Vec<f16>)> = scene.compose(&scene.all_tiles(), None).unwrap();
+            let dirty = scene
+                .apply(&klad_core::ops::parse_lines(line).unwrap(), &brushes)
+                .unwrap();
+            matches_the_export(&scene, line);
+            let after = scene.compose(&scene.all_tiles(), None).unwrap();
+            before
+                .iter()
+                .zip(&after)
+                .filter(|(a, b)| a != b)
+                .for_each(|(a, _)| assert!(dirty.contains(&a.0), "{line}: tile {} is redrawn", a.0));
+        });
+        (0..5).for_each(|_| {
+            scene.step(klad_core::history::Stack::Undo, &brushes).unwrap().unwrap();
+            matches_the_export(&scene, "after an undo");
+        });
+        scene.set_frame(4, &brushes).unwrap();
+        matches_the_export(&scene, "after a step");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_drag_and_a_layer_preview_on_keyed_drawings_show_what_the_edit_makes() {
+        let (dir, brushes) = keyed("keyed-drag", "");
+        let mut scene = Scene::open(&dir).unwrap();
+        scene.set_frame(3, &brushes).unwrap();
+        [
+            r#"{"op":"set","id":"wall","transform.x":-60,"transform.y":20}"#,
+            r#"{"op":"set","id":"ball","fill":"none"}"#,
+            r#"{"op":"set","id":"leaf","transform.y":-40}"#,
+        ]
+        .iter()
+        .for_each(|line| {
+            let tiles = preview_agrees(&mut scene, klad_core::ops::parse_lines(line).unwrap(), &[], &brushes);
+            assert!(tiles > 0, "{line}");
+        });
+        let mut group = scene.bundle.doc.layer("g").unwrap().clone();
+        klad_core::keys::set(
+            &mut group.keys,
+            "x",
+            klad_core::keys::Key {
+                frame: 3,
+                value: 90.0,
+                ease: klad_core::keys::Ease::Linear,
+            },
+        )
+        .unwrap();
+        scene.preview_layer(group).unwrap();
+        matches_the_export(&scene, "a group previewed at another place");
+        assert!(scene.end_preview("g").unwrap());
+        matches_the_export(&scene, "after the preview");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_frame_drawn_behind_never_replaces_the_one_on_the_canvas() {
+        let (dir, brushes) = keyed("keyed-behind", "");
+        let mut scene = Scene::open(&dir).unwrap();
+        let later = scene.frame_job(3, &brushes).unwrap().run().unwrap();
+        scene.take_loaded(later.paint, later.vector);
+        matches_the_export(&scene, "with frame 3 loaded behind");
+        let image = |scene: &mut Scene, frame: u32| scene.frame_request(frame, false, 0, &brushes).run().unwrap().image;
+        let behind = image(&mut scene, 3);
+        scene.set_frame(3, &brushes).unwrap();
+        let shown = exported(&scene);
+        let off = behind.mips[0]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(shown.rgba.as_chunks::<4>().0)
+            .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 6))
+            .count();
+        assert!(off < 200, "the frame picture is off in {off} of 180000 pixels");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stroke_on_a_keyed_layer_lands_under_the_pen() {
+        let (dir, brushes) = keyed("keyed-pen", "");
+        ["p", "q"].iter().for_each(|id| {
+            let mut scene = Scene::open(&dir).unwrap();
+            let path = path_of(&scene, id);
+            scene.set_active(path).unwrap();
+            scene.set_frame(4, &brushes).unwrap();
+            let pen = [(250.0, 150.0), (330.0, 150.0)];
+            let before = tile_rgb(&scene, 290, 150);
+            let points: Vec<(f32, f32, f32)> = pen
+                .iter()
+                .map(|&at| scene.onto_active(at))
+                .map(|(x, y)| (x, y, 1.0))
+                .collect();
+            let stroke =
+                Stroke::new(scene.next_mark_id(), "ink", [0.0, 0.0, 0.0, 1.0], 30.0, 1).with_points(&points, 4.0);
+            let mut buffer = StrokeBuffer::new(600, 300);
+            let brush = brushes.get("ink").unwrap();
+            let mut painter = StrokePainter::live(brush, &stroke);
+            stroke
+                .samples
+                .iter()
+                .for_each(|s| painter.push_on(s, &mut buffer, None));
+            let live = buffer.take_dirty();
+            let preview = Preview {
+                buffer: &buffer,
+                twin: None,
+                color: stroke.color(),
+                opacity: 1.0,
+                blend: StrokeBlend::Normal,
+            };
+            let index = 290 / TILE;
+            let at = (150 * TILE + 290 % TILE) * 4;
+            let shown = scene.compose_painting(&live, &[], Some(&preview)).unwrap();
+            let tile = &shown
+                .iter()
+                .find(|(i, _)| *i == index)
+                .expect("the tile under the pen is redrawn")
+                .1;
+            let seen = [0, 1, 2].map(|c| (tile[at + c].to_f32() * 255.0) as u8);
+            assert!(
+                seen[0] < before[0],
+                "{id}: the live stroke shows under the pen: {before:?} then {seen:?}"
+            );
+            let dirty = scene
+                .commit_stroke(stroke, &mut buffer, StrokeBlend::Normal, None)
+                .unwrap();
+            assert!(dirty.contains(&index), "{id}: {dirty:?}");
+            assert!(tile_rgb(&scene, 290, 150)[0] < before[0], "{id}: it stays there");
+            fs::remove_dir_all(scene.bundle.cache_dir()).unwrap();
+        });
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn onion_ghosts_of_keyed_shapes_show_at_their_own_frame() {
+        let extra = r##"{"op":"add","cel":{"id":"late","frame":3},"in":"near"}
+{"op":"add","node":{"id":"dot","type":"rect","x":20,"y":20,"w":60,"h":60,"fill":"#e0a000"},"in":"near","frame":3}
+{"op":"key","id":"dot","frame":3,"x":400}
+{"op":"key","id":"dot","frame":4,"x":440}"##;
+        let (dir, brushes) = keyed("keyed-onion", extra);
+        let mut scene = Scene::open(&dir).unwrap();
+        let path = path_of(&scene, "near");
+        scene.set_active(path).unwrap();
+        scene.onion_on = true;
+        scene.set_frame(1, &brushes).unwrap();
+        let ghost = scene.onions["near"].alpha_at(450.0, 50.0);
+        assert!(
+            ghost > 0.1,
+            "the next drawing's square shows where frame 3 has it: {ghost}"
+        );
+        assert_eq!(
+            scene.onions["near"].alpha_at(50.0, 50.0),
+            0.0,
+            "and not at its rest place"
+        );
+        onion_agrees(&scene);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn undo_and_redo_reuse_remembered_vector_rasters() {
         let brushes = BrushSet::presets();
@@ -3971,7 +4339,8 @@ mod tests {
         assert!(scene.memo.iter().any(|(c, _, r)| c == "cv" && r.hash() == after));
         scene.step(klad_core::history::Stack::Redo, &brushes).unwrap().unwrap();
         assert_eq!(scene.rasters["cv"].hash(), after);
-        let fresh = rasterize_nodes(&nodes_of(&scene.bundle.doc, "cv"), 600, 300).unwrap();
+        let nodes = scene.bundle.doc.vector_at("cv", 0).unwrap().nodes();
+        let fresh = rasterize_nodes(&nodes, 600, 300).unwrap();
         assert_eq!(fresh.hash(), after);
         agrees(&scene);
     }
@@ -4193,7 +4562,7 @@ mod tests {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let plan = onion::plan(doc, scene.frame, &scene.onion_layers(), &scene.onion);
-        let onions = onion::build(doc, &plan, &scene.rasters);
+        let onions = onion::build(doc, &plan, &scene.rasters).unwrap();
         let full = klad_render::compose_view(doc, scene.frame, &paint, View::scaled(1.0), None, Some(&onions)).unwrap();
         let plain = compose(doc, scene.frame, &paint, View::scaled(1.0)).unwrap();
         let points: Vec<(usize, usize)> = (0..12)

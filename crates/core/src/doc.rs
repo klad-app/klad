@@ -1865,6 +1865,116 @@ pub fn nodes_at(nodes: &[Node], frame: u32) -> Vec<Node> {
         .collect()
 }
 
+pub struct Placed<'a> {
+    pub layer: &'a Layer,
+    pub cel: &'a Cel,
+    frame: u32,
+    pivot: [f32; 2],
+    moves: Vec<Transform>,
+}
+
+fn any_keyed(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| !n.keys.is_empty() || any_keyed(n.children()))
+}
+
+impl Placed<'_> {
+    pub fn keyed(&self) -> bool {
+        !self.moves.is_empty() || any_keyed(&self.cel.nodes)
+    }
+
+    pub fn state(&self) -> u64 {
+        use crate::rng::{FNV_OFFSET, fnv};
+        if !self.keyed() {
+            return 0;
+        }
+        let mut nodes = Vec::new();
+        walk_nodes(&self.cel.nodes, &mut nodes);
+        let hash = self
+            .moves
+            .iter()
+            .flat_map(|t| [t.x, t.y, t.rotate, t.sx, t.sy])
+            .chain(self.pivot)
+            .fold(FNV_OFFSET, |h, v| fnv(h, &v.to_bits().to_le_bytes()));
+        nodes
+            .into_iter()
+            .filter(|n| !n.keys.is_empty())
+            .fold(hash, |h, n| {
+                crate::keys::state(&n.keys, self.frame)
+                    .into_iter()
+                    .fold(fnv(h, n.id.as_bytes()), |h, (prop, value)| {
+                        fnv(fnv(h, prop.as_bytes()), &value.to_le_bytes())
+                    })
+            })
+            .max(1)
+    }
+
+    pub fn nodes(&self) -> Vec<Node> {
+        if !self.keyed() {
+            return self.cel.nodes.clone();
+        }
+        nodes_at(&self.cel.nodes, self.frame)
+            .into_iter()
+            .map(|node| {
+                self.moves.iter().rev().fold(node, |inside, moved| Node {
+                    transform: Transform {
+                        pivot: Some(self.pivot),
+                        ..*moved
+                    },
+                    visible: inside.visible,
+                    ..Node::new(&inside.id.clone(), Shape::Group { children: vec![inside] })
+                })
+            })
+            .collect()
+    }
+}
+
+impl Document {
+    fn placed<'a>(&'a self, path: &[usize], cel: &'a Cel, frame: u32) -> Option<Placed<'a>> {
+        let moves = (1..=path.len())
+            .filter_map(|n| self.locate_path(&path[..n])?.keyed(frame).1)
+            .collect();
+        Some(Placed {
+            layer: self.locate_path(path)?,
+            cel,
+            frame,
+            pivot: [self.canvas.width as f32 / 2.0, self.canvas.height as f32 / 2.0],
+            moves,
+        })
+    }
+
+    pub fn vector_at(&self, cel: &str, frame: u32) -> Option<Placed<'_>> {
+        let Loc::Cel(path, c) = self.locate(cel)? else {
+            return None;
+        };
+        let layer = self.locate_path(&path).filter(|l| l.kind() == Kind::Vector)?;
+        self.placed(&path, &layer.cels()[c], frame)
+    }
+
+    pub fn vectors_at(&self, frame: u32) -> Vec<Placed<'_>> {
+        fn walk<'a>(layers: &'a [Layer], frame: u32, pivot: [f32; 2], moves: &[Transform], out: &mut Vec<Placed<'a>>) {
+            layers.iter().for_each(|layer| {
+                let moves: Vec<Transform> = moves.iter().copied().chain(layer.keyed(frame).1).collect();
+                if layer.kind() == Kind::Vector
+                    && let Some(cel) = layer.content_at(frame)
+                {
+                    out.push(Placed {
+                        layer,
+                        cel,
+                        frame,
+                        pivot,
+                        moves: moves.clone(),
+                    });
+                }
+                walk(layer.children(), frame, pivot, &moves, out);
+            });
+        }
+        let mut out = Vec::new();
+        let pivot = [self.canvas.width as f32 / 2.0, self.canvas.height as f32 / 2.0];
+        walk(&self.layers, frame, pivot, &[], &mut out);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1952,6 +2062,56 @@ mod tests {
         assert_eq!(shapes.cel_at(7).unwrap().id, "c4");
         assert_eq!(doc.paint_content_at(4).len(), 1);
         assert_eq!(doc.paint_cels().len(), 2);
+    }
+
+    #[test]
+    fn a_vector_drawing_is_placed_by_its_layers_and_shapes_keys() {
+        let mut doc = sample();
+        let shapes = doc.layers.pop().unwrap();
+        doc.layers = vec![Layer::group("g2", "moves", vec![shapes])];
+        let still = doc.vector_at("c4", 3).unwrap();
+        assert!(!still.keyed());
+        assert_eq!((still.state(), still.nodes()), (0, still.cel.nodes.clone()));
+
+        let ramp = |to: f32| {
+            vec![
+                crate::keys::Key {
+                    frame: 0,
+                    value: 0.0,
+                    ease: Default::default(),
+                },
+                crate::keys::Key {
+                    frame: 4,
+                    value: to,
+                    ease: Default::default(),
+                },
+            ]
+        };
+        doc.layers[0].keys.insert("x".into(), ramp(40.0));
+        doc.layer_at_mut(&[0, 0]).keys.insert("y".into(), ramp(8.0));
+        if let Some(cels) = doc.layer_at_mut(&[0, 0]).cels_mut() {
+            cels[0].nodes[0].keys.insert("x".into(), ramp(12.0));
+        }
+        let at = |frame| doc.vector_at("c4", frame).unwrap();
+        assert!(at(0).keyed());
+        assert_ne!(at(0).state(), at(4).state());
+        assert_eq!(at(4).state(), at(7).state());
+        assert_eq!(
+            doc.vectors_at(4)
+                .iter()
+                .map(|p| (p.cel.id.as_str(), p.state()))
+                .collect::<Vec<_>>(),
+            [("c4", at(4).state())]
+        );
+        let nodes = at(4).nodes();
+        let outer = &nodes[0];
+        let inner = &outer.children()[0];
+        let shape = &inner.children()[0];
+        assert_eq!((outer.transform.x, outer.transform.y), (40.0, 0.0));
+        assert_eq!((inner.transform.x, inner.transform.y), (0.0, 8.0));
+        assert_eq!((shape.id.as_str(), shape.transform.x), ("n1", 12.0));
+        assert_eq!(outer.transform.pivot, Some([128.0, 64.0]));
+        assert!(doc.vector_at("c1", 0).is_none());
     }
 
     #[test]
