@@ -1,6 +1,6 @@
 use crate::Command;
 use anyhow::Result;
-use klad_trial::{DAYS, Edit, Trial};
+use klad_trial::{By, DAYS, Edit, Trial};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -24,7 +24,13 @@ pub fn begin(command: &Command) -> Result<()> {
 
 pub fn landed() {
     if let Some(running) = RUNNING.get() {
-        running.trial.finish(&running.edit);
+        running.trial.finish(&running.edit, By::here());
+    }
+}
+
+pub fn exported(format: &'static str) {
+    if let Some(trial) = Trial::here() {
+        trial.exported(format);
     }
 }
 

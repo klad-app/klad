@@ -331,6 +331,15 @@ impl Editor {
                 });
                 ui.end_row();
             }
+            if crate::trial::asks() {
+                row_label(ui, "Trial");
+                let mut share = crate::trial::shares() == Some(true);
+                let changed = ui.vertical(|ui| crate::trial::share_box(ui, &mut share)).inner;
+                if changed && !crate::trial::choose(share) {
+                    self.say(Tone::Error, "Could not save your choice about sharing trial usage");
+                }
+                ui.end_row();
+            }
         });
     }
 

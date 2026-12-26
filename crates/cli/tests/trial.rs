@@ -230,3 +230,107 @@ fn a_state_nobody_can_write_never_blocks() {
     home.ok(LATER, &["stroke", "a.klad", "l1", "--path", "M1 1 L9 9"]);
     assert_eq!(home.used(LATER), 1, "a damaged file starts again");
 }
+
+impl Home {
+    fn klad(&self) -> PathBuf {
+        ["Library/Application Support", "AppData", ".config"]
+            .iter()
+            .map(|c| self.dir.join(c).join("klad"))
+            .find(|d| d.is_dir())
+            .unwrap()
+    }
+
+    fn told(&self, now: &str, by: Option<&str>, args: &[&str], more: &[(&str, &str)]) {
+        let mut command = self.command(now, args);
+        command.env("KLAD_TRIAL_QUEUE", "1").env_remove("KLAD_BY");
+        if let Some(by) = by {
+            command.env("KLAD_BY", by);
+        }
+        let out = command.envs(more.iter().copied()).output().unwrap();
+        assert!(
+            matches!(out.status.code(), Some(0 | 77)),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn agree(&self) {
+        let file = self.klad().join("trial.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        state["share"] = Value::Bool(true);
+        std::fs::write(&file, state.to_string()).unwrap();
+    }
+
+    fn queue(&self) -> Vec<Value> {
+        let mut events: Vec<Value> = std::fs::read_dir(self.klad().join("telemetry/trial"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .map(|e| serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap())
+            .collect();
+        events.sort_by_key(|e| (e["time"].as_u64(), e["name"].as_str().map(str::to_string)));
+        events
+    }
+}
+
+const STROKE: [&str; 5] = ["stroke", "a.klad", "l1", "--path", "M1 1 L9 9"];
+
+#[test]
+fn commands_queue_events_only_after_a_yes_and_never_send() {
+    let home = Home::new("events");
+    home.told("2027-01-04T10:00", None, &["new", "a.klad"], &[]);
+    home.told("2027-01-04T10:01", Some("codex"), &STROKE, &[]);
+    home.told("2027-01-04T10:02", None, &["export", "a.klad", "-o", "a.png"], &[]);
+    assert!(home.queue().is_empty(), "nobody said yes");
+    home.agree();
+    home.told(
+        "2027-01-05T10:00",
+        Some("codex"),
+        &STROKE,
+        &[("KLAD_NO_TELEMETRY", "1")],
+    );
+    assert!(home.queue().is_empty(), "KLAD_NO_TELEMETRY wins");
+    (0..2).for_each(|_| {
+        home.told("2027-01-06T10:00", Some("someone@example.com"), &STROKE, &[]);
+        home.told(
+            "2027-01-06T10:01",
+            Some("person"),
+            &["export", "a.klad", "--svg", "-o", "a.svg"],
+            &[],
+        );
+        home.told("2027-01-09T10:00", None, &STROKE, &[]);
+    });
+    let events = home.queue();
+    let told: Vec<(&str, &Value)> = events
+        .iter()
+        .map(|e| (e["name"].as_str().unwrap(), &e["properties"]))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("trial_agent_worked", &serde_json::json!({"agent": "other", "day": 3})),
+            (
+                "trial_day_used",
+                &serde_json::json!({"day": 3, "days_since_start": 2, "first_edit_by": "agent"})
+            ),
+            ("trial_exported", &serde_json::json!({"format": "svg", "day": 3})),
+            (
+                "trial_ended",
+                &serde_json::json!({"agent_worked": true, "person_edited": false, "exported": true})
+            ),
+        ]
+    );
+    let text = events.iter().map(Value::to_string).collect::<String>();
+    assert!(!text.contains("example.com") && !text.contains("a.klad") && !text.contains(".svg"));
+}
+
+#[test]
+fn every_agent_app_klad_connects_has_a_name_the_events_know() {
+    klad_mcp::App::ALL.into_iter().for_each(|app| {
+        assert_eq!(
+            klad_trial::By::named(Some(app.word())),
+            klad_trial::By::Agent(app.word())
+        );
+    });
+}

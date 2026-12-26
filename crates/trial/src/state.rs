@@ -14,6 +14,18 @@ pub struct State {
     pub last_edit: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub practice: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started: Option<Date>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub agent_worked: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub person_edited: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exported: bool,
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
@@ -64,11 +76,20 @@ impl State {
         }
     }
 
-    pub fn edited(&mut self, began: &ZonedDateTime, ended: &ZonedDateTime) {
-        if self.standing(began) == Standing::Fresh {
+    pub fn edited(&mut self, began: &ZonedDateTime, ended: &ZonedDateTime) -> bool {
+        let counts = self.standing(began) == Standing::Fresh;
+        if counts {
+            self.started.get_or_insert(began.date());
             self.days.push(began.date());
         }
         self.last_edit = Some(seconds(ended));
+        counts
+    }
+
+    pub fn days_since_start(&self, day: Date) -> i32 {
+        self.started
+            .and_then(|start| start.until(day).ok())
+            .map_or(0, |span| span.get_days())
     }
 
     pub fn status(&self, now: &ZonedDateTime) -> Status {

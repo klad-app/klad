@@ -17,7 +17,7 @@ impl Session {
 
     fn start_with(home: &Path, root: &Path, env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_klad"))
-            .args(["mcp", "--root"])
+            .args(["mcp", "--client", "codex", "--root"])
             .arg(root)
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -425,6 +425,11 @@ fn an_agent_app_is_told_the_trial_ended_and_can_still_read_look_and_export() {
     ["2027-01-05T10:00[Europe/Brussels]", "2027-01-06T10:00[Europe/Brussels]"]
         .iter()
         .for_each(|now| drop(on(now).text("edit", json!({"drawing": "cat", "ops": stroke}))));
+    let queue = ["Library/Application Support", ".config"]
+        .iter()
+        .map(|c| home.join(c).join("klad/telemetry/trial"))
+        .find(|d| d.is_dir());
+    assert!(queue.is_none(), "nobody said yes to sharing");
     let doc = root.join("cat.klad/doc.json");
     let before = std::fs::read(&doc).unwrap();
     let mut s = on("2027-01-09T10:00[Europe/Brussels]");

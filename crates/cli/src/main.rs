@@ -3096,6 +3096,8 @@ fn mcp(
         .find(|p| p.extension().is_some_and(|e| e == "app"))
         .map(Path::to_path_buf);
     let client = client.map(|word| app(&word)).transpose()?;
+    #[cfg(feature = "editor")]
+    klad_app::share_trial_while_serving();
     klad_mcp::serve(klad_mcp::Config {
         program,
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -5867,6 +5869,17 @@ fn obey(command: Command) -> Result<()> {
                 (Some(f), _) => Some(klad_render::formats::Format::parse(f)?),
                 (None, found) => found,
             };
+            let kind = match () {
+                () if svg => "svg",
+                () if aseprite => "aseprite",
+                () if godot.is_some() || godot_scene.is_some() || godot_rig.is_some() => "godot",
+                () if tileset.is_some() => "tileset",
+                () if gif.is_some() => "gif",
+                () if sheet.is_some() => "sheet",
+                () if frames.is_some() => "frames",
+                () if clipboard => "clipboard",
+                () => format.map_or("png", klad_render::formats::Format::extension),
+            };
             let quality = klad_render::formats::Quality {
                 quality: quality.unwrap_or(90.0),
                 lossless,
@@ -6045,6 +6058,7 @@ fn obey(command: Command) -> Result<()> {
                     ),
                 }
             })?;
+            trial::exported(kind);
         }
         Command::SaveAs { bundle, to } => {
             let to = match to.parent().is_none_or(|p| p.as_os_str().is_empty()) {

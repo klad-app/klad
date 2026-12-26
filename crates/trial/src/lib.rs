@@ -1,6 +1,8 @@
+mod events;
 pub mod places;
 mod state;
 
+pub use events::{AGENTS, BY, By, Event, Moment, PERSON, Place, Queue, Reason, synthetic, token};
 use jiff::ZonedDateTime;
 pub use state::{DAYS, SESSION, Standing, State, Status};
 use state::{seconds, together};
@@ -80,11 +82,14 @@ struct Seen {
     edited: Option<i64>,
     written: Option<i64>,
     practice: Vec<String>,
+    person: bool,
+    settled: bool,
 }
 
 pub struct Trial {
     dir: Option<PathBuf>,
     clock: Clock,
+    reports: bool,
     seen: Mutex<Seen>,
 }
 
@@ -108,19 +113,24 @@ impl Trial {
         Self {
             dir,
             clock,
+            reports: false,
             seen: Mutex::default(),
         }
     }
 
+    pub fn reporting(self, reports: bool) -> Self {
+        Self { reports, ..self }
+    }
+
+    fn at_home() -> Self {
+        let dir = places::config().map(|c| c.join("klad"));
+        Self::new(dir, Arc::new(wall_clock)).reporting(events::reporting())
+    }
+
     pub fn here() -> Option<Arc<Self>> {
         static HERE: OnceLock<Option<Arc<Trial>>> = OnceLock::new();
-        HERE.get_or_init(|| {
-            is_trial().then(|| {
-                let dir = places::config().map(|c| c.join("klad"));
-                Arc::new(Self::new(dir, Arc::new(wall_clock)))
-            })
-        })
-        .clone()
+        HERE.get_or_init(|| is_trial().then(|| Arc::new(Self::at_home())))
+            .clone()
     }
 
     fn seen(&self) -> MutexGuard<'_, Seen> {
@@ -174,15 +184,107 @@ impl Trial {
             .map(|_| lock)
     }
 
-    fn change(&self, f: impl FnOnce(&mut State)) -> Option<State> {
+    fn change(&self, f: impl FnOnce(&mut State, &mut Vec<Event>)) -> Option<State> {
         let _lock = self.lock()?;
         let before = self.read()?;
         let mut state = before.clone();
-        f(&mut state);
+        let mut events = Vec::new();
+        f(&mut state, &mut events);
         if state != before {
             self.write(&state)?;
         }
+        if let Some(queue) = self.queue() {
+            events.iter().for_each(|e| {
+                let _ = queue.add(e);
+            });
+        }
         Some(state)
+    }
+
+    pub fn queue(&self) -> Option<Queue> {
+        self.dir.as_deref().map(Queue::at)
+    }
+
+    fn tell(&self, state: &mut State, events: &mut Vec<Event>, moment: Moment) {
+        let agreed = state.share == Some(true) || matches!(moment, Moment::ReasonGiven(_));
+        let key = moment.key();
+        if !self.reports || !agreed || state.sent.contains(&key) {
+            return;
+        }
+        let now = (self.clock)();
+        let day = state.status(&now).day;
+        let time = u64::try_from(now.timestamp().as_millisecond()).unwrap_or(0);
+        events.push(Event::of(moment, state, day, time));
+        state.sent.push(key);
+    }
+
+    pub fn record(&self, moment: Moment) {
+        self.change(|state, events| {
+            state.exported |= matches!(moment, Moment::Exported(_));
+            self.tell(state, events, moment);
+        });
+    }
+
+    pub fn exported(&self, format: &'static str) {
+        let told = |s: &State| {
+            s.exported && (!self.reports || s.share != Some(true) || s.sent.contains(&Moment::Exported(format).key()))
+        };
+        if !self.read().is_some_and(|s| told(&s)) {
+            self.record(Moment::Exported(format));
+        }
+    }
+
+    pub fn asks(&self) -> bool {
+        self.reports
+    }
+
+    pub fn shares(&self) -> Option<bool> {
+        self.read().and_then(|s| s.share)
+    }
+
+    pub fn choose(&self, share: bool) -> bool {
+        let today = (self.clock)().date();
+        let kept = self.change(|state, events| {
+            state.share = Some(share);
+            state.started.get_or_insert(today);
+            match share {
+                true => self.tell(state, events, Moment::Started),
+                false => self.queue().iter().for_each(Queue::clear),
+            }
+        });
+        let mut seen = self.seen();
+        (seen.person, seen.settled) = (false, false);
+        kept.is_some()
+    }
+
+    pub fn reason_given(&self) -> bool {
+        let key = Moment::ReasonGiven(Reason::Price).key();
+        self.read().is_some_and(|s| s.sent.contains(&key))
+    }
+
+    pub fn settled(&self) -> bool {
+        self.seen().settled
+    }
+
+    pub fn wants_agent_work(&self) -> bool {
+        let Some(state) = self.read().filter(|_| self.reports) else {
+            return false;
+        };
+        let open = state.share == Some(true) && !state.sent.contains(&Moment::PersonChangedAgentWork.key());
+        self.seen().settled = !open;
+        open && state.agent_worked
+    }
+
+    pub fn convert(&self) {
+        let left = self.file().is_some_and(|f| f.is_file());
+        let key = Moment::Converted.key();
+        if left
+            && self
+                .read()
+                .is_some_and(|s| s.share == Some(true) && !s.sent.contains(&key))
+        {
+            self.record(Moment::Converted);
+        }
     }
 
     fn surely_over(&self, now: &ZonedDateTime) -> bool {
@@ -203,6 +305,7 @@ impl Trial {
         };
         if !running && let Some(state) = self.read() {
             if state.standing(&now) == Standing::Over && self.surely_over(&now) {
+                self.record(Moment::Ended);
                 return Err(Ended);
             }
             self.seen().practice = state.practice;
@@ -215,28 +318,47 @@ impl Trial {
         Ok(Edit { began: now, practice })
     }
 
-    pub fn finish(&self, edit: &Edit) {
+    pub fn finish(&self, edit: &Edit, by: By) {
         if edit.practice {
             return;
         }
         let now = (self.clock)();
         let at = seconds(&now);
-        let written = {
+        let due = {
             let mut seen = self.seen();
             seen.edited = Some(at);
-            seen.written
+            seen.written.is_none_or(|last| (at - last).abs() >= WRITE_EVERY) || (by == By::Person && !seen.person)
         };
-        if written.is_some_and(|last| (at - last).abs() < WRITE_EVERY) {
+        if !due {
             return;
         }
-        if self.change(|state| state.edited(&edit.began, &now)).is_some() {
-            self.seen().written = Some(at);
+        let kept = self.change(|state, events| {
+            if state.edited(&edit.began, &now) {
+                let since = state.days_since_start(edit.began.date());
+                let day = state.days.len();
+                self.tell(state, events, Moment::DayUsed { day, since, by });
+            }
+            match by {
+                By::Person => {
+                    state.person_edited = true;
+                    self.tell(state, events, Moment::PersonEdited);
+                }
+                By::Agent(agent) => {
+                    state.agent_worked = true;
+                    self.tell(state, events, Moment::AgentWorked(agent));
+                }
+            }
+        });
+        if kept.is_some() {
+            let mut seen = self.seen();
+            seen.written = Some(at);
+            seen.person |= by == By::Person;
         }
     }
 
     pub fn practise(&self, drawing: &Path) {
         let path = whole(drawing);
-        self.change(|state| {
+        self.change(|state, _| {
             if !state.practice.contains(&path) {
                 state.practice.push(path.clone());
             }
@@ -252,6 +374,16 @@ impl Trial {
         let now = (self.clock)();
         self.read().is_some_and(|s| s.standing(&now) == Standing::Over) && self.surely_over(&now)
     }
+}
+
+pub fn converted() {
+    if !is_trial() {
+        Trial::at_home().convert();
+    }
+}
+
+pub fn zone() -> Option<String> {
+    jiff::tz::TimeZone::system().iana_name().map(str::to_string)
 }
 
 #[cfg(test)]

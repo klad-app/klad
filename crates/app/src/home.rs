@@ -90,6 +90,7 @@ pub(crate) struct Home {
     pub(crate) update: Option<crate::updates::Release>,
     pub(crate) update_open: bool,
     pub(crate) ended_open: bool,
+    pub(crate) sharing: Option<bool>,
     pub(crate) checking: Option<std::sync::mpsc::Receiver<updates::Checked>>,
     native_menus: bool,
     menus_built: Option<u64>,
@@ -168,6 +169,7 @@ impl Home {
             update: None,
             update_open: false,
             ended_open: false,
+            sharing: None,
             checking: None,
             native_menus: false,
             menus_built: None,
@@ -480,7 +482,7 @@ impl Home {
                     path
                 }
                 (Picked::Run(Cmd::GetKlad), None) => {
-                    ctx.open_url(egui::OpenUrl::new_tab(crate::trial::page()));
+                    ctx.open_url(egui::OpenUrl::new_tab(crate::trial::buying(klad_trial::Place::Help)));
                     path
                 }
                 (Picked::Run(Cmd::Quit), None) => {
@@ -674,6 +676,7 @@ impl Home {
                                 self.update_open = true;
                             }
                             ui.add_space(theme::space::XL);
+                            crate::trial::ask(ui, &mut self.sharing);
                             chosen = start.ui(ui, &mut self.settings);
                         });
                     });

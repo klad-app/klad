@@ -12,33 +12,51 @@ use klad_core::ops::parse_lines;
 use klad_trial::State;
 use std::path::PathBuf;
 
+mod sharing;
+
 const STROKE: &str = r#"{"op":"stroke","layer":"l1","path":"M10 10 L90 60"}"#;
 
 struct Stage {
     dir: PathBuf,
     now: Arc<Mutex<String>>,
+    reports: bool,
 }
 
 impl Stage {
     fn new(name: &str) -> Self {
+        Self::with(name, false)
+    }
+
+    fn reporting(name: &str) -> Self {
+        Self::with(name, true)
+    }
+
+    fn with(name: &str, reports: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("klad-trial-app-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let stage = Self {
             dir: std::fs::canonicalize(&dir).unwrap(),
             now: Arc::new(Mutex::new("2027-01-04T10:00".to_string())),
+            reports,
         };
         stage.start_klad();
         stage
     }
 
-    fn start_klad(&self) {
+    fn trial(&self) -> Trial {
         let now = self.now.clone();
         let clock = Arc::new(move || format!("{}[Europe/Brussels]", now.lock().unwrap()).parse().unwrap());
-        play(Some(Gate::of(Arc::new(Trial::new(
-            Some(self.dir.join("config")),
-            clock,
-        )))));
+        Trial::new(Some(self.dir.join("config")), clock).reporting(self.reports)
+    }
+
+    fn start_klad(&self) {
+        play(Some(Gate::of(Arc::new(self.trial()))));
+    }
+
+    fn queued(&self) -> Vec<String> {
+        let waiting = self.trial().queue().unwrap().waiting();
+        waiting.into_iter().map(|e| e.name).collect()
     }
 
     fn at(&self, now: &str) {
@@ -76,9 +94,13 @@ impl Stage {
     }
 
     fn home(&self, path: Option<&Path>) -> Harness<'static, Home> {
+        self.open(path, true)
+    }
+
+    fn open(&self, path: Option<&Path>, welcomed: bool) -> Harness<'static, Home> {
         let settings = Settings {
             drawings: Some(self.dir.display().to_string()),
-            welcomed: true,
+            welcomed,
             ..Settings::default()
         };
         let mut home = Home::with(settings, None, None);
@@ -303,4 +325,26 @@ fn trial_pictures() {
     stage.use_up();
     shot(Some(&path), "2-ended-over-the-editor.png");
     shot(None, "3-ended-over-the-start.png");
+    let asking = Stage::reporting("pictures-asking");
+    let ask = |welcomed: bool, name: &str, steps: usize| {
+        let settings = Settings {
+            drawings: Some(asking.dir.display().to_string()),
+            welcomed,
+            ..Settings::default()
+        };
+        let mut home = Home::with(settings, None, None);
+        home.begin(&egui::Context::default(), None);
+        let mut h = Harness::builder()
+            .with_size(vec2(1200.0, 780.0))
+            .with_step_dt(1.0 / 30.0)
+            .wgpu()
+            .build_ui_state(|ui, home: &mut Home| home.frame(ui), home);
+        h.run_steps(steps);
+        h.render().unwrap().save(out.join(name)).unwrap();
+    };
+    ask(false, "4-onboarding.png", 110);
+    ask(true, "5-start-asking.png", 8);
+    choose(false);
+    asking.use_up();
+    ask(true, "6-ended-with-the-question.png", 8);
 }

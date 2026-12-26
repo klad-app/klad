@@ -60,6 +60,7 @@ pub struct Ran {
 pub struct Klad {
     program: PathBuf,
     roots: Option<Vec<PathBuf>>,
+    env: Vec<(String, String)>,
 }
 
 impl Default for Klad {
@@ -77,12 +78,19 @@ impl Klad {
         Self {
             program: program.into(),
             roots: None,
+            env: Vec::new(),
         }
+    }
+
+    pub fn with_env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((name.into(), value.into()));
+        self
     }
 
     pub fn confined(&self, roots: &[PathBuf]) -> Self {
         Self {
             program: self.program.clone(),
+            env: self.env.clone(),
             roots: Some(
                 roots
                     .iter()
@@ -149,6 +157,7 @@ impl Klad {
             source,
         };
         let mut process = Command::new(&self.program);
+        process.envs(self.env.iter().map(|(name, value)| (name, value)));
         if let Some(roots) = &self.roots {
             process.env(ROOTS, std::env::join_paths(roots).unwrap_or_default());
             process.current_dir(

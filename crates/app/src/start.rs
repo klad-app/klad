@@ -869,7 +869,11 @@ pub fn brought_in(path: &Path) -> Result<(PathBuf, Option<String>)> {
             "the klad command line tool is missing next to the editor, so an Aseprite file or a picture cannot be opened: install klad again (it ships both)"
         );
     };
-    let out = klad_core::process::command(exe).arg("import").arg(path).output()?;
+    let out = klad_core::process::command(exe)
+        .arg("import")
+        .arg(path)
+        .env(klad_trial::BY, klad_trial::PERSON)
+        .output()?;
     let said = String::from_utf8_lossy(&out.stderr).to_string();
     if out.status.code() == Some(klad_trial::EXIT) {
         crate::trial::refuse();

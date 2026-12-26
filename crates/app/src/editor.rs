@@ -1440,6 +1440,7 @@ impl Editor {
     pub(crate) fn say(&mut self, tone: Tone, text: impl Into<String>) {
         let text = crate::commands::local_keys(&text.into());
         if crate::trial::told_by(&text) {
+            crate::trial::refuse();
             self.ctx.request_repaint();
             return;
         }

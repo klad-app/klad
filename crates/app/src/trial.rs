@@ -1,14 +1,19 @@
 use crate::theme::{self, Hint};
 use crate::widgets::{card_frame, ghost_button, primary_button, secondary_button};
 use egui::RichText;
-use klad_trial::{Edit, Ended, Status, Trial};
-use std::path::Path;
+use klad_trial::{By, Edit, Ended, Moment, Place, Reason, Status, Trial};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const FRESH: Duration = Duration::from_secs(1);
 const WINDOW: f32 = 460.0;
+pub const SHARE: &str =
+    "Share anonymous trial usage, such as \"came back on day 2\". Never your drawings, files or prompts.";
+const PRIVACY: &str = "https://klad.studio/privacy#app";
+const WHY: &str = "What stopped you from buying klad?";
+const SENDS: &str = "Optional. A click sends your answer with klad's version and your system, and nothing about who you are. It is sent even if you share nothing else.";
 const ENDED: &str = "Your free trial has ended. Everything you made is still yours: you can open, view and export it at any time. To keep drawing, get klad.";
 
 #[derive(Clone)]
@@ -16,6 +21,9 @@ pub struct Gate {
     trial: Arc<Trial>,
     refused: Arc<AtomicBool>,
     status: Arc<Mutex<Option<(Instant, Status)>>>,
+    shares: Arc<Mutex<Option<Option<bool>>>>,
+    answered: Arc<Mutex<Option<bool>>>,
+    comparing: Arc<AtomicBool>,
 }
 
 impl Gate {
@@ -24,6 +32,9 @@ impl Gate {
             trial,
             refused: Arc::default(),
             status: Arc::default(),
+            shares: Arc::default(),
+            answered: Arc::default(),
+            comparing: Arc::default(),
         }
     }
 
@@ -37,6 +48,33 @@ impl Gate {
                 status
             }
         }
+    }
+
+    fn shares(&self) -> Option<bool> {
+        *crate::stats::lock(&self.shares).get_or_insert_with(|| self.trial.shares())
+    }
+
+    fn answered(&self) -> bool {
+        *crate::stats::lock(&self.answered).get_or_insert_with(|| self.trial.reason_given())
+    }
+
+    fn record(&self, moment: Moment) {
+        self.trial.record(moment);
+        crate::telemetry::wake();
+    }
+
+    fn compare(&self, drawing: PathBuf) {
+        if !self.trial.asks() || self.trial.settled() || self.comparing.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let gate = self.clone();
+        crate::background().spawn(move || {
+            if gate.trial.wants_agent_work() && klad_core::history::reworked(&drawing, "editor", "cli").unwrap_or(false)
+            {
+                gate.record(Moment::PersonChangedAgentWork);
+            }
+            gate.comparing.store(false, Ordering::Relaxed);
+        });
     }
 }
 
@@ -71,14 +109,14 @@ pub fn ended() -> bool {
     here().is_some_and(|g| g.trial.ended())
 }
 
-pub struct Pass(Option<(Gate, Edit)>);
+pub struct Pass(Option<(Gate, Edit, Option<PathBuf>)>);
 
 pub fn begin(drawing: Option<&Path>) -> Result<Pass, Ended> {
     let Some(gate) = here() else {
         return Ok(Pass(None));
     };
     match gate.trial.begin(drawing) {
-        Ok(edit) => Ok(Pass(Some((gate, edit)))),
+        Ok(edit) => Ok(Pass(Some((gate, edit, drawing.map(Path::to_path_buf))))),
         Err(ended) => {
             gate.refused.store(true, Ordering::Relaxed);
             Err(ended)
@@ -88,8 +126,11 @@ pub fn begin(drawing: Option<&Path>) -> Result<Pass, Ended> {
 
 impl Pass {
     pub fn landed(self) {
-        if let Some((gate, edit)) = self.0 {
-            gate.trial.finish(&edit);
+        if let Some((gate, edit, drawing)) = self.0 {
+            gate.trial.finish(&edit, By::Person);
+            if let Some(drawing) = drawing {
+                gate.compare(drawing);
+            }
         }
     }
 }
@@ -114,21 +155,124 @@ pub fn told_by(text: &str) -> bool {
     text.contains(&Ended.to_string())
 }
 
+pub fn asks() -> bool {
+    here().is_some_and(|g| g.trial.asks())
+}
+
+pub fn unasked() -> bool {
+    here().is_some_and(|g| g.trial.asks() && g.shares().is_none())
+}
+
+pub fn shares() -> Option<bool> {
+    here()?.shares()
+}
+
+pub fn choose(share: bool) -> bool {
+    let Some(gate) = here() else {
+        return true;
+    };
+    let kept = gate.trial.choose(share);
+    *crate::stats::lock(&gate.shares) = Some(gate.trial.shares());
+    crate::telemetry::wake();
+    kept
+}
+
+pub fn skipped() {
+    if unasked() {
+        choose(false);
+    }
+}
+
+pub fn ticked() -> bool {
+    shares().unwrap_or_else(crate::region::ticked_here)
+}
+
 pub fn page() -> String {
     klad_trial::page(status().map_or(0, |s| s.used))
 }
 
-fn get_klad(ui: &mut egui::Ui, made: egui::Button<'_>) {
+pub fn buying(place: Place) -> String {
+    if let Some(gate) = here() {
+        gate.record(Moment::BuyClicked(place));
+    }
+    page()
+}
+
+pub fn share_box(ui: &mut egui::Ui, on: &mut bool) -> bool {
+    let changed = ui
+        .checkbox(on, SHARE)
+        .hint("days used, whether your agent or you drew, and whether you exported, with klad's version and your system; no ID that follows you")
+        .changed();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+        ui.hyperlink_to("Privacy policy", PRIVACY);
+    });
+    changed
+}
+
+pub fn ask(ui: &mut egui::Ui, answer: &mut Option<bool>) {
+    if !unasked() {
+        return;
+    }
+    let mut on = answer.unwrap_or_else(ticked);
+    let mut save = false;
+    crate::widgets::card(ui, |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            save = ui
+                .add(secondary_button("Save"))
+                .hint("keep this choice; Settings > Updates changes it at any time")
+                .clicked();
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                share_box(ui, &mut on);
+            });
+        });
+    });
+    ui.add_space(theme::space::LG);
+    *answer = Some(on);
+    if save {
+        choose(on);
+    }
+}
+
+fn get_klad(ui: &mut egui::Ui, made: egui::Button<'_>, place: Place) {
     if ui
         .add(made)
         .hint("the page on klad.studio where you buy klad, in your browser")
         .clicked()
     {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(page()));
+        ui.ctx().open_url(egui::OpenUrl::new_tab(buying(place)));
     }
 }
 
-pub fn parts(ui: &mut egui::Ui) {
+fn why(ui: &mut egui::Ui) {
+    let Some(gate) = here().filter(|g| g.trial.asks()) else {
+        return;
+    };
+    ui.add_space(theme::space::LG);
+    ui.separator();
+    ui.add_space(theme::space::SM);
+    if gate.answered() {
+        ui.label(RichText::new("Thank you, that helps.").color(theme::WEAK));
+        return;
+    }
+    ui.label(RichText::new(WHY).strong());
+    ui.label(RichText::new(SENDS).color(theme::WEAK));
+    ui.add_space(theme::space::SM);
+    let clicked = Reason::ALL
+        .into_iter()
+        .filter(|reason| {
+            ui.add(secondary_button(reason.words()).min_size(egui::vec2(WINDOW, 0.0)))
+                .clicked()
+        })
+        .last();
+    if let Some(reason) = clicked {
+        gate.record(Moment::ReasonGiven(reason));
+        *crate::stats::lock(&gate.answered) = Some(true);
+    }
+}
+
+fn parts_at(ui: &mut egui::Ui, place: Place) {
     let Some(status) = status() else {
         return;
     };
@@ -139,19 +283,23 @@ pub fn parts(ui: &mut egui::Ui) {
     };
     match ui.layout().prefer_right_to_left() {
         true => {
-            get_klad(ui, secondary_button("Get klad"));
+            get_klad(ui, secondary_button("Get klad"), place);
             words(ui);
         }
         false => {
             words(ui);
-            get_klad(ui, secondary_button("Get klad"));
+            get_klad(ui, secondary_button("Get klad"), place);
         }
     }
 }
 
+pub fn parts(ui: &mut egui::Ui) {
+    parts_at(ui, Place::Start);
+}
+
 pub fn line(ui: &mut egui::Ui) {
     if on() {
-        ui.horizontal(parts);
+        ui.horizontal(|ui| parts_at(ui, Place::Help));
     }
 }
 
@@ -172,7 +320,7 @@ pub fn window(ctx: &egui::Context) -> bool {
             ui.label(ENDED);
             ui.add_space(theme::space::LG);
             ui.horizontal(|ui| {
-                get_klad(ui, primary_button("Get klad"));
+                get_klad(ui, primary_button("Get klad"), Place::Ended);
                 if ui
                     .add(ghost_button("Keep viewing"))
                     .hint("close this and look around; every drawing still opens and exports (Esc)")
@@ -181,6 +329,7 @@ pub fn window(ctx: &egui::Context) -> bool {
                     keep = false;
                 }
             });
+            why(ui);
         });
     keep && !modal.should_close()
 }

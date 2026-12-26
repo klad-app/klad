@@ -19,6 +19,7 @@ mod picker;
 mod places;
 mod planes;
 mod preview;
+mod region;
 pub mod report;
 mod settings;
 mod sparkle;
@@ -37,6 +38,7 @@ mod widgets;
 mod windows_graphics;
 
 pub use home::run;
+pub use telemetry::share_trial_while_serving;
 
 pub fn agent_roots() -> Vec<std::path::PathBuf> {
     settings::default_path()

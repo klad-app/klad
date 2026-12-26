@@ -1407,7 +1407,7 @@ impl Editor {
             Cmd::Guides => self.open_link(klad_core::contact::GUIDES.to_string()),
             Cmd::WhatsNew => self.open_link(klad_core::contact::CHANGES.to_string()),
             Cmd::CheckUpdates => self.check_for_updates(),
-            Cmd::GetKlad => self.open_link(crate::trial::page()),
+            Cmd::GetKlad => self.open_link(crate::trial::buying(klad_trial::Place::Help)),
             Cmd::CopyPath => {
                 let path = self.scene.bundle.root.display().to_string();
                 self.ctx.copy_text(path.clone());

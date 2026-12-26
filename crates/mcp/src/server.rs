@@ -11,6 +11,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const BY: &str = "KLAD_BY";
 pub const SKILL: &str = include_str!("../../../docs/skill/SKILL.md");
 pub const SKILL_URI: &str = "klad://skill";
 const LONGEST: f32 = 1024.0;
@@ -187,7 +188,7 @@ pub fn base64(bytes: &[u8]) -> String {
 impl Server {
     pub fn new(config: Config) -> Self {
         Self {
-            klad: Klad::at(&config.program),
+            klad: Klad::at(&config.program).with_env(BY, config.client.map_or("other", crate::App::word)),
             config,
             tool_router: Self::tool_router(),
         }

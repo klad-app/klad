@@ -9,11 +9,11 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 use uuid::Uuid;
 
-const TOKEN: Option<&str> = option_env!("KLAD_POSTHOG_TOKEN");
 const HOST: &str = "https://eu.i.posthog.com";
 const MAX_PENDING: usize = 64;
 const WEEK: u64 = 7 * 86400 * 1000;
 const SESSION: &str = "KLAD_LAUNCH_ID";
+const TRIAL_EVERY: Duration = Duration::from_secs(60);
 static RUN: OnceLock<Run> = OnceLock::new();
 
 struct Run {
@@ -66,6 +66,8 @@ struct Record {
     time: u64,
     kind: Kind,
     graphics: Option<String>,
+    #[serde(default)]
+    edition: String,
 }
 
 fn disabled(dir: &Path) -> bool {
@@ -112,18 +114,8 @@ pub(crate) fn set_enabled(yes: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn project_token(token: Option<&str>) -> Option<&str> {
-    token.map(str::trim).filter(|s| s.starts_with("phc_") && s.len() > 4)
-}
-
 pub(crate) fn start() {
-    let Some(token) = project_token(TOKEN) else { return };
-    if cfg!(any(test, debug_assertions))
-        || crate::updates::site() != Some("https://klad.studio")
-        || std::env::var_os("KLAD_NO_TELEMETRY").is_some()
-    {
-        return;
-    }
+    let Some(token) = klad_trial::token() else { return };
     let Some(dir) = places::config().map(|p| p.join("klad/telemetry")) else {
         return;
     };
@@ -145,14 +137,40 @@ pub(crate) fn start() {
     let _ = std::thread::Builder::new()
         .name("klad diagnostics".into())
         .spawn(move || {
-            while rx.recv().is_ok() {
-                std::thread::sleep(Duration::from_millis(300));
-                let _ = drain(&dir, |batch| deliver(batch, token));
+            klad_trial::converted();
+            loop {
+                match rx.recv_timeout(TRIAL_EVERY) {
+                    Ok(()) => {
+                        std::thread::sleep(Duration::from_millis(300));
+                        let _ = drain(&dir, |batch| deliver(batch, token));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                let _ = share_trial(|events| deliver_trial(events, token));
             }
         });
+    self::wake();
     if inherited.is_none() {
         record(Kind::Launch, None);
     }
+}
+
+pub(crate) fn wake() {
+    if let Some(run) = RUN.get() {
+        let _ = run.wake.try_send(());
+    }
+}
+
+pub fn share_trial_while_serving() {
+    let Some(token) = klad_trial::token() else { return };
+    let _ = std::thread::Builder::new().name("klad trial".into()).spawn(move || {
+        klad_trial::converted();
+        loop {
+            let _ = share_trial(|events| deliver_trial(events, token));
+            std::thread::sleep(TRIAL_EVERY);
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -179,6 +197,7 @@ pub(crate) fn record(kind: Kind, graphics: Option<String>) {
         time: now_ms(),
         kind,
         graphics,
+        edition: klad_trial::edition().into(),
     };
     if let Ok(bytes) = serde_json::to_vec(&event) {
         let path = run.dir.join(format!("{}.json", event.id));
@@ -226,6 +245,67 @@ fn drain(dir: &Path, send: impl FnOnce(&[Record]) -> anyhow::Result<()>) -> anyh
     Ok(())
 }
 
+fn share_trial(send: impl FnOnce(&[klad_trial::Event]) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    match places::config() {
+        Some(config) => drain_trial(&klad_trial::Queue::at(&config.join("klad")), send),
+        None => Ok(()),
+    }
+}
+
+fn drain_trial(
+    queue: &klad_trial::Queue,
+    send: impl FnOnce(&[klad_trial::Event]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if queue.waiting().is_empty() {
+        return Ok(());
+    }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(queue.folder().join("sending"))?;
+    lock.lock()?;
+    let events = queue.waiting();
+    if !events.is_empty() {
+        send(&events)?;
+        queue.sent(&events);
+    }
+    Ok(())
+}
+
+fn enqueue_trial(client: &posthog::Client, e: &klad_trial::Event, system: &str) -> anyhow::Result<()> {
+    let mut event = Event::new(e.name.clone(), e.id.to_string());
+    event.insert_option("process_person_profile", false)?;
+    event.insert_prop("$geoip_disable", true)?;
+    for (key, value) in &e.properties {
+        event.insert_prop(key.clone(), value)?;
+    }
+    for (key, value) in [
+        ("$app_version", e.version.clone()),
+        ("$os", std::env::consts::OS.into()),
+        ("system", system.into()),
+        ("occurred_at", report::stamp(e.time / 1000)),
+        ("record_id", e.id.to_string()),
+        ("edition", e.edition.clone()),
+    ] {
+        event.insert_prop(key, value)?;
+    }
+    if klad_trial::synthetic() {
+        event.insert_prop("synthetic", true)?;
+    }
+    client.capture(event);
+    Ok(())
+}
+
+fn deliver_trial(events: &[klad_trial::Event], token: &str) -> anyhow::Result<()> {
+    let system = report::system();
+    delivered(
+        token,
+        || true,
+        |client| events.iter().try_for_each(|e| enqueue_trial(client, e, &system)),
+    )
+}
+
 fn enqueue(client: &posthog::Client, r: &Record, system: &str) -> anyhow::Result<()> {
     let props = [
         ("$app_version", r.version.clone()),
@@ -234,7 +314,9 @@ fn enqueue(client: &posthog::Client, r: &Record, system: &str) -> anyhow::Result
         ("occurred_at", report::stamp(r.time / 1000)),
         ("record_id", r.id.to_string()),
         ("graphics", r.graphics.clone().unwrap_or_default()),
+        ("edition", r.edition.clone()),
     ];
+    let synthetic = klad_trial::synthetic();
     if let Some(issue) = r.kind.issue() {
         let mut options = CaptureExceptionOptions::new()
             .distinct_id(r.launch.to_string())
@@ -245,6 +327,9 @@ fn enqueue(client: &posthog::Client, r: &Record, system: &str) -> anyhow::Result
         for (key, value) in props {
             options = options.property(key, value)?;
         }
+        if synthetic {
+            options = options.property("synthetic", true)?;
+        }
         client.capture_exception_with(&std::io::Error::other(issue), options)?;
     } else {
         let mut event = Event::new(r.kind.name().to_owned(), r.launch.to_string());
@@ -253,12 +338,15 @@ fn enqueue(client: &posthog::Client, r: &Record, system: &str) -> anyhow::Result
         for (key, value) in props {
             event.insert_prop(key, value)?;
         }
+        if synthetic {
+            event.insert_prop("synthetic", true)?;
+        }
         client.capture(event);
     }
     Ok(())
 }
 
-fn options(token: &str, failed: Arc<AtomicBool>) -> anyhow::Result<ClientOptionsBuilder> {
+fn options(token: &str, failed: Arc<AtomicBool>, allowed: fn() -> bool) -> anyhow::Result<ClientOptionsBuilder> {
     let mut options = ClientOptionsBuilder::default();
     options
         .api_key(token.to_owned())
@@ -275,8 +363,8 @@ fn options(token: &str, failed: Arc<AtomicBool>) -> anyhow::Result<ClientOptions
                 .build()?,
         )
         .max_capture_attempts(1)
-        .before_send(|mut e| {
-            if enabled() == Some(false) {
+        .before_send(move |mut e| {
+            if !allowed() {
                 return None;
             }
             let id = e.remove_prop("record_id")?;
@@ -288,12 +376,22 @@ fn options(token: &str, failed: Arc<AtomicBool>) -> anyhow::Result<ClientOptions
 }
 
 fn deliver(batch: &[Record], token: &str) -> anyhow::Result<()> {
-    let failed = Arc::new(AtomicBool::new(false));
-    let client = posthog::client(options(token, failed.clone())?.build()?);
     let system = report::system();
-    for r in batch.iter().rev() {
-        enqueue(&client, r, &system)?;
-    }
+    delivered(
+        token,
+        || enabled() != Some(false),
+        |client| batch.iter().rev().try_for_each(|r| enqueue(client, r, &system)),
+    )
+}
+
+fn delivered(
+    token: &str,
+    allowed: fn() -> bool,
+    fill: impl FnOnce(&posthog::Client) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let failed = Arc::new(AtomicBool::new(false));
+    let client = posthog::client(options(token, failed.clone(), allowed)?.build()?);
+    fill(&client)?;
     client.flush();
     client.shutdown();
     anyhow::ensure!(!failed.load(Ordering::Relaxed), "delivery failed");
@@ -304,14 +402,6 @@ fn deliver(batch: &[Record], token: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_a_configured_project_token_enables_reporting() {
-        for token in [None, Some(""), Some("  "), Some("phc_"), Some("personal_key")] {
-            assert!(project_token(token).is_none());
-        }
-        assert_eq!(project_token(Some(" phc_test ")), Some("phc_test"));
-    }
-
     fn example(kind: Kind) -> Record {
         Record {
             id: Uuid::new_v4(),
@@ -320,6 +410,7 @@ mod tests {
             time: now_ms(),
             kind,
             graphics: Some("Dx12 NVIDIA RTX 4050".into()),
+            edition: "trial".into(),
         }
     }
 
@@ -378,7 +469,7 @@ mod tests {
     #[test]
     fn sdk_reports_exceptions_without_profiles_or_raw_stack_frames() {
         let (tx, rx) = mpsc::channel();
-        let config = options("phc_test", Arc::new(AtomicBool::new(false)))
+        let config = options("phc_test", Arc::new(AtomicBool::new(false)), || true)
             .unwrap()
             .host("http://127.0.0.1:1")
             .before_send(move |e| {
@@ -412,6 +503,7 @@ mod tests {
             assert_eq!(event.properties()["$geoip_disable"], true);
             assert_eq!(event.distinct_id(), r.launch.to_string());
             assert!(!event.properties().contains_key("record_id"));
+            assert_eq!(event.properties()["edition"], "trial");
         }
         for event in &sent[2..] {
             assert_eq!(event.event_name(), "$exception");
@@ -424,5 +516,56 @@ mod tests {
                 .to_string()
                 .contains("0xC0000005")
         );
+    }
+    #[test]
+    fn a_launch_queued_by_an_older_klad_is_still_read() {
+        let mut old = serde_json::to_value(example(Kind::Launch)).unwrap();
+        old.as_object_mut().unwrap().remove("edition");
+        assert_eq!(serde_json::from_value::<Record>(old).unwrap().edition, "");
+    }
+
+    #[test]
+    fn trial_events_wait_offline_and_carry_nothing_that_links_them() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let clock = Arc::new(|| "2027-01-04T10:00[Europe/Brussels]".parse().unwrap());
+        let trial = klad_trial::Trial::new(Some(dir.clone()), clock).reporting(true);
+        trial.choose(true);
+        trial.finish(&trial.begin(None).unwrap(), klad_trial::By::Agent("codex"));
+        let queue = trial.queue().unwrap();
+        assert_eq!(queue.waiting().len(), 3);
+        drain_trial(&queue, |_| anyhow::bail!("offline")).unwrap_err();
+        assert_eq!(queue.waiting().len(), 3, "nothing is lost offline");
+        let (tx, rx) = mpsc::channel();
+        drain_trial(&queue, |events| {
+            let config = options("phc_test", Arc::new(AtomicBool::new(false)), || true)?
+                .host("http://127.0.0.1:1")
+                .before_send(move |e| {
+                    tx.send(e).unwrap();
+                    None
+                })
+                .build()?;
+            let client = posthog::client(config);
+            events.iter().try_for_each(|e| enqueue_trial(&client, e, "macOS 15"))?;
+            client.flush();
+            client.shutdown();
+            Ok(())
+        })
+        .unwrap();
+        assert!(queue.waiting().is_empty(), "and nothing is sent twice");
+        let sent: Vec<_> = rx.try_iter().collect();
+        let mut names: Vec<&str> = sent.iter().map(|e| e.event_name()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["trial_agent_worked", "trial_day_used", "trial_started"]);
+        let people: std::collections::BTreeSet<_> = sent.iter().map(|e| e.distinct_id().to_string()).collect();
+        assert_eq!(people.len(), 3, "every event has an id of its own");
+        sent.iter().for_each(|e| {
+            assert_eq!(e.options()["process_person_profile"], false);
+            assert_eq!(e.properties()["$geoip_disable"], true);
+            assert_eq!(e.properties()["occurred_at"], "2027-01-04 09:00:00");
+            assert!(e.properties().contains_key("edition") && e.properties().contains_key("$app_version"));
+            let said = serde_json::to_string(e.properties()).unwrap();
+            assert!(!said.contains(&dir.display().to_string()) && !said.contains(".klad"));
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 }
