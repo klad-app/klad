@@ -31,7 +31,7 @@ SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
 ChangesAssociations=yes
-CloseApplications=yes
+CloseApplications=force
 #if GetEnv("KLAD_SIGN") == "1"
 SignTool=klad
 #endif

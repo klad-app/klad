@@ -16,7 +16,11 @@ impl Session {
     }
 
     fn start_with(home: &Path, root: &Path, env: &[(&str, &str)]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_klad"))
+        Self::start_from(Path::new(env!("CARGO_BIN_EXE_klad")), home, root, env)
+    }
+
+    fn start_from(klad: &Path, home: &Path, root: &Path, env: &[(&str, &str)]) -> Self {
+        let mut child = Command::new(klad)
             .args(["mcp", "--client", "codex", "--root"])
             .arg(root)
             .env("HOME", home)
@@ -457,5 +461,42 @@ fn an_agent_app_is_told_the_trial_ended_and_can_still_read_look_and_export() {
         "run",
         json!({"command": "export", "drawing": "cat", "args": ["-o", "cat.png"]}),
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_full_klad_put_over_the_trial_lets_a_connected_agent_draw_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("trial-over");
+    let (home, root) = (dir.join("home"), dir.join("drawings"));
+    [&home, &root].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+    let built = Path::new(env!("CARGO_BIN_EXE_klad"));
+    let app = built.with_file_name(format!("klad-over-{}", std::process::id()));
+    std::fs::create_dir_all(&app).unwrap();
+    let klad = app.join("klad");
+    std::fs::hard_link(built, &klad).unwrap();
+    let on = |now: &str| {
+        Session::start_from(
+            &klad,
+            &home,
+            &root,
+            &[("KLAD_EDITION", "trial"), ("KLAD_TRIAL_NOW", now)],
+        )
+    };
+    let edit = json!({"drawing": "cat", "ops": [{"op": "stroke", "layer": "l1", "path": "M10 10 L90 60"}]});
+    on("2027-01-04T10:00[Europe/Brussels]").text("new", json!({"drawing": "cat", "width": 200, "height": 120}));
+    ["2027-01-05T10:00[Europe/Brussels]", "2027-01-06T10:00[Europe/Brussels]"]
+        .iter()
+        .for_each(|now| drop(on(now).text("edit", edit.clone())));
+    let mut agent = on("2027-01-09T10:00[Europe/Brussels]");
+    assert!(agent.refused("edit", edit.clone()).contains("The klad trial has ended"));
+    std::fs::remove_file(&klad).unwrap();
+    let full = format!("#!/bin/sh\nKLAD_EDITION=full exec '{}' \"$@\"\n", built.display());
+    std::fs::write(&klad, full).unwrap();
+    std::fs::set_permissions(&klad, std::fs::Permissions::from_mode(0o755)).unwrap();
+    agent.text("edit", edit);
+    drop(agent);
+    let _ = std::fs::remove_dir_all(&app);
     let _ = std::fs::remove_dir_all(&dir);
 }

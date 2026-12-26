@@ -14,7 +14,18 @@ signed() {
   echo "$1: $status"
   [[ "$status" == Valid\ * ]] || { echo "error: $1 is not validly signed" >&2; exit 1; }
 }
+running() {
+  local found
+  found="$(MSYS_NO_PATHCONV=1 tasklist /FI "IMAGENAME eq klad.exe" 2>/dev/null || true)"
+  grep -qi '^klad\.exe' <<<"$found"
+}
 for setup in "$@"; do
+  if [ -e "$app/klad.exe" ]; then
+    { sleep 600 | "$app/klad.exe" mcp --root "$(mktemp -d)"; } >/dev/null 2>&1 &
+    for _ in $(seq 20); do running && break; sleep 1; done
+    running || { echo "error: klad mcp did not start, so installing over a running klad was not tried" >&2; exit 1; }
+    echo "an agent's klad mcp is running while $(basename "$setup") installs"
+  fi
   edition=full
   [[ "$(basename "$setup")" != klad-trial-* ]] || edition=trial
   set -x

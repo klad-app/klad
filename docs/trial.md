@@ -100,7 +100,7 @@ Read them with care:
 
 ## Editions
 
-Both editions share one version number, bundle identifier and Windows app ID. The full app installs over the trial, keeps settings, recent drawings and connected agents, and never reads the trial's state to decide anything.
+Both editions share one version number, bundle identifier and Windows app ID. The full app installs over the trial, keeps settings, recent drawings and connected agents, and never reads the trial's state to decide anything. On a Mac that is dragging the new `klad.app` onto Applications and choosing **Replace**, on Windows running the installer. The Windows installer closes a klad that is still running, also the `klad mcp` of an agent app, which may need a restart to find klad again.
 
 A trial asks `https://klad.studio/api/appcast/trial/<major>` for updates and the full app asks `https://klad.studio/api/appcast/<major>`, both with `?os=windows` on Windows. An update keeps the days that were used.
 
