@@ -364,7 +364,7 @@ impl Editor {
         let developer = self.settings.developer;
         let shown: Vec<Cmd> = Cmd::ALL
             .into_iter()
-            .filter(|c| developer || !crate::commands::DEVELOPER.contains(c))
+            .filter(|c| crate::commands::offered(*c, developer))
             .filter(|c| {
                 filter.is_empty()
                     || c.spec().name.contains(filter.as_str())

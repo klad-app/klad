@@ -1843,6 +1843,7 @@ impl Scene {
         def: Option<&klad_core::brushes::BrushDef>,
     ) -> Result<Vec<usize>> {
         self.end_previews()?;
+        self.may_change()?;
         self.bundle.ensure_unchanged()?;
         let mut landed = self.finish_redraws()?;
         let cel = self.ensure_active_cel()?;
@@ -1861,6 +1862,7 @@ impl Scene {
 
     pub fn commit_fill(&mut self, fill: Fill, brushes: &BrushSet) -> Result<Vec<usize>> {
         self.end_previews()?;
+        self.may_change()?;
         self.bundle.ensure_unchanged()?;
         let mut landed = self.finish_redraws()?;
         let cel = self.ensure_active_cel()?;
@@ -1935,6 +1937,7 @@ impl Scene {
         brushes: &BrushSet,
     ) -> Result<Option<(String, Vec<usize>)>> {
         self.end_previews()?;
+        let pass = crate::trial::begin(Some(&self.bundle.root))?;
         self.bundle.ensure_unchanged()?;
         let touched = klad_core::history::peek(&self.bundle, stack)?
             .and_then(|(_, patch)| patch)
@@ -1947,6 +1950,7 @@ impl Scene {
             return Ok(None);
         };
         self.bundle.stamp("editor")?;
+        pass.landed();
         let dirty = match (old, touched) {
             (Some(old), _) => self.sync(&old, brushes)?,
             (None, Some(cels)) => self.sync_nodes(&cels, brushes)?,
@@ -2466,6 +2470,7 @@ impl Scene {
 
     pub fn save_active(&mut self, summary: &str) -> Result<usize> {
         self.end_previews()?;
+        let pass = crate::trial::begin(Some(&self.bundle.root))?;
         let Some(cel) = self.active_cel() else {
             return Ok(0);
         };
@@ -2487,6 +2492,7 @@ impl Scene {
         self.bundle.doc.note_marks(&cel, data.marks());
         self.bundle.save()?;
         self.bundle.stamp("editor")?;
+        pass.landed();
         Ok(bytes.len())
     }
 
@@ -2503,12 +2509,19 @@ impl Scene {
         self.apply_with(ops, brushes).map(|(dirty, _)| dirty)
     }
 
+    pub fn may_change(&self) -> Result<()> {
+        crate::trial::begin(Some(&self.bundle.root))?;
+        Ok(())
+    }
+
     pub fn apply_with(&mut self, ops: &[Op], brushes: &BrushSet) -> Result<(Vec<usize>, Applied)> {
         self.end_previews()?;
+        let pass = crate::trial::begin(Some(&self.bundle.root))?;
         self.bundle.ensure_unchanged()?;
         let old = self.bundle.doc.clone();
         let applied = self.bundle.apply_as(ops, "editor")?;
         self.bundle.stamp("editor")?;
+        pass.landed();
         Ok((self.sync(&old, brushes)?, applied))
     }
 
@@ -2554,10 +2567,12 @@ impl Scene {
         if self.end_previews()? {
             return self.apply(ops, brushes);
         }
+        let pass = crate::trial::begin(Some(&self.bundle.root))?;
         self.bundle.ensure_unchanged()?;
         let old = self.bundle.doc.clone();
         self.bundle.apply_as(ops, "editor")?;
         self.bundle.stamp("editor")?;
+        pass.landed();
         let (cel, hash, raster) = rendered;
         let mut extra = BTreeSet::new();
         if let Some(shapes) = Shapes::at(&self.bundle.doc, &cel, self.frame).filter(|s| s.hash == hash) {

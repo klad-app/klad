@@ -27,6 +27,7 @@ mod stats;
 mod sync;
 mod telemetry;
 mod theme;
+mod trial;
 mod updater;
 pub mod updates;
 mod view;

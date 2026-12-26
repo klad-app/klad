@@ -263,6 +263,7 @@ pub enum Cmd {
     Guides,
     WhatsNew,
     CheckUpdates,
+    GetKlad,
     PaintOver,
     CompareReference,
     About,
@@ -630,7 +631,7 @@ use Repeat as R;
 use Trigger as T;
 
 impl Cmd {
-    pub const ALL: [Cmd; 279] = [
+    pub const ALL: [Cmd; 280] = [
         Cmd::Brush,
         Cmd::Eraser,
         Cmd::Fill,
@@ -880,6 +881,7 @@ impl Cmd {
         Cmd::Guides,
         Cmd::WhatsNew,
         Cmd::CheckUpdates,
+        Cmd::GetKlad,
         Cmd::About,
         Cmd::Export,
         Cmd::AddFont,
@@ -3400,6 +3402,15 @@ impl Cmd {
                 R::No,
                 "what changed in each version of klad, on klad.studio",
             ),
+            Cmd::GetKlad => spec(
+                "help.get-klad",
+                "get klad",
+                icon::LINK,
+                G::Panels,
+                T::None,
+                R::No,
+                "the page on klad.studio where you buy klad, in your browser",
+            ),
             Cmd::CheckUpdates => spec(
                 "help.check-updates",
                 "check for updates",
@@ -3679,6 +3690,7 @@ impl Cmd {
             Cmd::Guides => "Guides",
             Cmd::WhatsNew => "What's new",
             Cmd::CheckUpdates => "Check for updates…",
+            Cmd::GetKlad => "Get klad",
             Cmd::PaintOver => "Paint over…",
             Cmd::CompareReference => "Compare with reference",
             Cmd::About => "About klad and licences",
@@ -4178,6 +4190,7 @@ pub const MENUS: [Menu; 9] = [
             Run(Cmd::Guides),
             Run(Cmd::WhatsNew),
             Run(Cmd::CheckUpdates),
+            Run(Cmd::GetKlad),
             Run(Cmd::Palette),
             Run(Cmd::Keys),
             Line,
@@ -4189,6 +4202,13 @@ pub const MENUS: [Menu; 9] = [
 ];
 
 pub const DEVELOPER: [Cmd; 3] = [Cmd::Numbers, Cmd::ResetNumbers, Cmd::Spin];
+
+pub fn offered(cmd: Cmd, developer: bool) -> bool {
+    match cmd {
+        Cmd::GetKlad => crate::trial::on(),
+        _ => developer || !DEVELOPER.contains(&cmd),
+    }
+}
 
 #[cfg(any(target_os = "macos", test))]
 pub const IN_APP_MENU: [Cmd; 2] = [Cmd::Settings, Cmd::Quit];

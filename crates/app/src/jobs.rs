@@ -56,6 +56,7 @@ pub enum Outcome {
     Failed(String),
     Cancelled,
     Rerun,
+    TrialEnded,
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +193,7 @@ impl Jobs {
                     }
                     Err(e) => Outcome::Failed(format!("cannot run it again: {e}")),
                 },
+                Ok(e) if e.code == Some(klad_trial::EXIT) => Outcome::TrialEnded,
                 Ok(e) => Outcome::Failed((r.spec.failure)(&e.stdout, &e.stderr)),
             };
             events.push(event(outcome));

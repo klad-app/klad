@@ -120,17 +120,20 @@ pub fn now() -> u64 {
 
 pub type Checked = Result<Option<Release>, String>;
 
-fn answer(code: &str, body: &str) -> Result<String, String> {
+fn answer(code: &str, body: &str, trial: bool) -> Result<Option<String>, String> {
     match code.trim() {
-        "200" => Ok(body.to_string()),
+        "200" => Ok(Some(body.to_string())),
+        "404" if trial => Ok(None),
         "404" => Err("no release of klad is published yet".to_string()),
         other => Err(format!("the releases feed answered {other}")),
     }
 }
 
-fn fetch(feed: &str) -> Result<String, String> {
+fn fetch(feed: &str) -> Result<Option<String>, String> {
     if !feed.starts_with("http") {
-        return std::fs::read_to_string(feed).map_err(|e| format!("reading {feed}: {e}"));
+        return std::fs::read_to_string(feed)
+            .map(Some)
+            .map_err(|e| format!("reading {feed}: {e}"));
     }
     let out = klad_core::process::command("curl")
         .args([
@@ -150,11 +153,14 @@ fn fetch(feed: &str) -> Result<String, String> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let (body, code) = text.rsplit_once('\n').unwrap_or(("", &text));
-    answer(code, body)
+    answer(code, body, klad_trial::is_trial())
 }
 
 pub fn check(feed: &str, current: &str) -> Checked {
-    let release = parse(&fetch(feed)?).ok_or_else(|| "the releases feed did not make sense".to_string())?;
+    let Some(text) = fetch(feed)? else {
+        return Ok(None);
+    };
+    let release = parse(&text).ok_or_else(|| "the releases feed did not make sense".to_string())?;
     Ok(Some(release).filter(|r| newer(current, &r.version)))
 }
 
@@ -192,8 +198,14 @@ pub fn spawn(feed: String) -> std::sync::mpsc::Receiver<Checked> {
 }
 
 pub fn feed() -> String {
-    std::env::var("KLAD_UPDATE_FEED")
-        .unwrap_or_else(|_| feed_for(option_env!("KLAD_SITE"), env!("CARGO_PKG_VERSION"), cfg!(windows)))
+    std::env::var("KLAD_UPDATE_FEED").unwrap_or_else(|_| {
+        feed_for(
+            option_env!("KLAD_SITE"),
+            env!("CARGO_PKG_VERSION"),
+            cfg!(windows),
+            klad_trial::is_trial(),
+        )
+    })
 }
 
 fn site_of(built: Option<&str>) -> Option<&str> {
@@ -205,7 +217,7 @@ pub fn site() -> Option<&'static str> {
 }
 
 pub fn downloads() -> Option<String> {
-    downloads_for(option_env!("KLAD_SITE"))
+    downloads_for(option_env!("KLAD_SITE")).filter(|_| !klad_trial::is_trial())
 }
 
 fn downloads_for(built: Option<&str>) -> Option<String> {
@@ -307,10 +319,11 @@ pub fn dialog(ctx: &egui::Context, release: &Release, install: Option<&Install>,
     }
 }
 
-fn feed_for(site: Option<&str>, version: &str, windows: bool) -> String {
-    match site_of(site) {
+fn feed_for(site: Option<&str>, version: &str, windows: bool, trial: bool) -> String {
+    match site_of(site).or(trial.then_some(klad_core::contact::SITE)) {
         Some(site) => format!(
-            "{site}/api/appcast/{}{}",
+            "{site}/api/appcast/{}{}{}",
+            if trial { "trial/" } else { "" },
             parts(version).first().copied().unwrap_or(0),
             if windows { "?os=windows" } else { "" }
         ),
@@ -455,11 +468,19 @@ mod tests {
             Err("the releases feed did not make sense".to_string())
         );
         assert_eq!(
-            answer("404", ""),
+            answer("404", "", false),
             Err("no release of klad is published yet".to_string())
         );
-        assert_eq!(answer("503", ""), Err("the releases feed answered 503".to_string()));
-        assert_eq!(answer("200", "{}"), Ok("{}".to_string()));
+        assert_eq!(
+            answer("404", "", true),
+            Ok(None),
+            "a trial whose feed is not there yet stays quiet"
+        );
+        assert_eq!(
+            answer("503", "", true),
+            Err("the releases feed answered 503".to_string())
+        );
+        assert_eq!(answer("200", "{}", false), Ok(Some("{}".to_string())));
         assert!(newer("0.9.3", "0.10.0") && !newer("1.2.0", "1.1.9") && newer("0.1.0", "v0.1.1"));
         assert!(due(true, 0, DAY) && !due(true, DAY, DAY + 60) && !due(false, 0, 10 * DAY));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -468,20 +489,47 @@ mod tests {
     #[test]
     fn a_bought_build_asks_the_sites_appcast_for_its_major_and_reads_the_newest_item() {
         assert_eq!(
-            feed_for(Some("https://klad-dev.atelier-schaaf.be/"), "0.5.0", false),
+            feed_for(Some("https://klad-dev.atelier-schaaf.be/"), "0.5.0", false, false),
             "https://klad-dev.atelier-schaaf.be/api/appcast/0"
         );
         assert_eq!(
-            feed_for(Some("https://klad.studio"), "1.2.3", false),
+            feed_for(Some("https://klad.studio"), "1.2.3", false, false),
             "https://klad.studio/api/appcast/1"
         );
         assert_eq!(
-            feed_for(Some("https://klad.studio"), "1.2.3", true),
+            feed_for(Some("https://klad.studio"), "1.2.3", true, false),
             "https://klad.studio/api/appcast/1?os=windows",
             "on Windows it asks for the Windows installers"
         );
-        assert_eq!(feed_for(None, "1.2.3", true), FEED, "a build from source asks GitHub");
-        assert_eq!(feed_for(Some(""), "1.2.3", false), FEED);
+        assert_eq!(
+            feed_for(None, "1.2.3", true, false),
+            FEED,
+            "a build from source asks GitHub"
+        );
+        assert_eq!(feed_for(Some(""), "1.2.3", false, false), FEED);
+    }
+
+    #[test]
+    fn a_trial_asks_only_the_trial_feed_and_the_full_app_never_does() {
+        let sites = [
+            None,
+            Some(""),
+            Some("https://klad.studio"),
+            Some("https://dev.klad.studio/"),
+        ];
+        sites.iter().for_each(|site| {
+            [false, true].iter().for_each(|windows| {
+                let trial = feed_for(*site, "1.2.3", *windows, true);
+                assert!(trial.contains("/api/appcast/trial/1"), "{trial}");
+                assert_eq!(trial.ends_with("?os=windows"), *windows, "{trial}");
+                let full = feed_for(*site, "1.2.3", *windows, false);
+                assert!(!full.contains("trial"), "{full}");
+            });
+        });
+        assert_eq!(
+            feed_for(None, "1.2.3", false, true),
+            "https://klad.studio/api/appcast/trial/1"
+        );
         let windows = parse(
             r#"<rss><channel><item><title>klad 1.0.4</title><link>https://klad.studio/docs/changelog</link><sparkle:shortVersionString>1.0.4</sparkle:shortVersionString><description><![CDATA[<p>Faster.</p>]]></description><enclosure url="https://klad.studio/api/updates/1.0.4/klad-1.0.4-windows-x86_64-setup.exe?a=1&amp;b=2" sparkle:os="windows" length="10" type="application/octet-stream"/></item></channel></rss>"#,
         )

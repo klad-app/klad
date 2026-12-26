@@ -37,6 +37,7 @@ mod sheetin;
 mod sprites;
 mod svgin;
 mod svgout;
+mod trial;
 
 use agent::{Look, Output};
 use anyhow::{Context, Result, anyhow, bail};
@@ -2956,6 +2957,14 @@ enum Command {
         long_about = "Check now whether a newer klad is out, on klad's releases page (the editor also checks once a day by itself, and its About window has check now). KLAD_UPDATE_FEED points it at another feed, a URL or a JSON file shaped like GitHub's latest release.\n\n  klad updates"
     )]
     Updates,
+    #[command(
+        about = "How far the free trial is: days used and days left",
+        long_about = "How far the free trial is: the edition of this klad (trial or full), the days used and the days left. A day counts only when something is drawn or changed on it; looking, rendering and exporting are free, and stay free after the trial. The full klad has no trial.\n\n  klad trial\n  klad trial --json"
+    )]
+    Trial {
+        #[arg(long, help = "Print {edition, days, used, left, ended, url}")]
+        json: bool,
+    },
     #[command(about = "Measure stroke storage, brush speed, replay, cache and compositing")]
     Bench {
         #[arg(long, default_value_t = 10_000)]
@@ -3524,8 +3533,11 @@ fn main() {
             true => eprintln!("error: {e:?}"),
             false => eprintln!("error: {e:#}"),
         }
-        let changed = e.downcast_ref::<klad_core::bundle::Changed>().is_some();
-        std::process::exit(if changed { CHANGED_EXIT } else { 1 });
+        std::process::exit(match () {
+            () if e.downcast_ref::<klad_core::bundle::Changed>().is_some() => CHANGED_EXIT,
+            () if e.downcast_ref::<klad_trial::Ended>().is_some() => klad_trial::EXIT,
+            () => 1,
+        });
     }
 }
 
@@ -3562,7 +3574,15 @@ fn run() -> Result<()> {
     let mut cli = Cli::command();
     let matches = cli.get_matches_mut();
     roots::args(&cli, &matches)?;
-    match Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit()).command {
+    let command = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit()).command;
+    trial::begin(&command)?;
+    obey(command)?;
+    trial::landed();
+    Ok(())
+}
+
+fn obey(command: Command) -> Result<()> {
+    match command {
         Command::Import {
             files,
             clipboard,
@@ -6363,6 +6383,7 @@ fn run() -> Result<()> {
                 Err(_) => bail!(updates::outcome(&checked)),
             }
         }
+        Command::Trial { json } => trial::show(json),
         Command::Bench { strokes, size, seed } => bench::run(strokes, size, seed)?,
         Command::Mcp {
             root,

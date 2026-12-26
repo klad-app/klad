@@ -1,4 +1,4 @@
-_Last updated: 2026-12-26 12:58_
+_Last updated: 2026-12-26 18:20_
 
 # klad: design
 
@@ -25,6 +25,7 @@ crates/
   render   compositing, vector rendering, filters, overlays (Skia, CPU raster)
   cli      the `klad` binary, and `klad-editor`
   app      the editor, behind the `editor` feature (on by default)
+  trial    the rules and the state file of the free trial (`docs/trial.md`)
 ```
 
 Two binaries from one crate: `klad`, the command line, and `klad-editor`, the editor alone (a windowed program on Windows, the executable of `klad.app` on a Mac, started by the Linux AppImage). `klad open [bundle]` launches the same editor from the command line, on the bundle or, without one, on the start window (new, open, recent). `--no-default-features` builds `klad` without the editor. `klad --version` and the editor's About show the version and `git describe` of the commit it was built from (`crates/version.rs`, shared by both crates' build scripts; `KLAD_BUILD` overrides it).
@@ -403,6 +404,8 @@ Every command with its options is in `docs/cli.md`, which `klad reference` (hidd
 - **Not built:** a Claude Desktop extension file (`.mcpb`) and HTTP.
 
 An error is one line on stderr (`error: reading a.klad/doc.json: No such file or directory`) and exit code 1, whatever `RUST_BACKTRACE` says; a bug (a panic) is one line too, with where it happened and where to report it. `KLAD_BACKTRACE=1` prints the whole chain and the backtrace instead.
+
+**The trial (2026-12-26).** A build with `KLAD_EDITION=trial` is the complete app for three days of use, then read-only. The rules and the state file are in `crates/trial` (no other klad crate knows the date); the CLI asks once per changing command (`trial::does` names every command), the editor asks in the scene's write paths and when the brush or fill goes down. A refused edit exits with code 77. A state that cannot be read, locked or written allows the edit. `docs/trial.md` has the rules and how to play a trial through.
 
 | Command | Purpose |
 |---|---|

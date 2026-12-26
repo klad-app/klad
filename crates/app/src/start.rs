@@ -196,8 +196,10 @@ impl Start {
         if path.exists() {
             bail!("{} already exists: pick another name", path.display());
         }
+        let pass = crate::trial::begin(None)?;
         std::fs::create_dir_all(expand(&self.folder))?;
         Bundle::blank(&path, &self.blank(), "editor")?;
+        pass.landed();
         if expand(&self.folder) != settings.drawings_folder() {
             settings.drawings = Some(expand(&self.folder).display().to_string());
         }
@@ -869,6 +871,10 @@ pub fn brought_in(path: &Path) -> Result<(PathBuf, Option<String>)> {
     };
     let out = klad_core::process::command(exe).arg("import").arg(path).output()?;
     let said = String::from_utf8_lossy(&out.stderr).to_string();
+    if out.status.code() == Some(klad_trial::EXIT) {
+        crate::trial::refuse();
+        return Err(klad_trial::Ended.into());
+    }
     if !out.status.success() {
         bail!("{}", said.trim().trim_start_matches("error: "));
     }
@@ -1025,6 +1031,7 @@ fn decode(bytes: &[u8]) -> Result<egui::ColorImage> {
 }
 
 pub fn first_steps(settings: &Settings) -> Result<PathBuf> {
+    crate::trial::begin(None)?;
     let folder = settings.drawings_folder();
     std::fs::create_dir_all(&folder)?;
     let path = samples::free_path(&folder, "first steps");
@@ -1036,6 +1043,7 @@ pub fn first_steps(settings: &Settings) -> Result<PathBuf> {
         ..Blank::default()
     };
     Bundle::blank(&path, &blank, "editor")?;
+    crate::trial::practise(&path);
     Ok(path)
 }
 

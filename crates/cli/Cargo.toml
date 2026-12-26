@@ -13,6 +13,7 @@ klad-brush = { path = "../brush" }
 klad-core = { path = "../core" }
 klad-mcp = { path = "../mcp" }
 klad-render = { path = "../render" }
+klad-trial = { path = "../trial" }
 libm = "0.2.16"
 notify = "8"
 rayon = "1.12.0"

@@ -1431,9 +1431,18 @@ impl Editor {
         vec2(w as f32, h as f32)
     }
 
+    #[cfg(test)]
+    pub(crate) fn middle_of_the_canvas(&self) -> egui::Pos2 {
+        self.canvas_rect.center()
+    }
+
     #[track_caller]
     pub(crate) fn say(&mut self, tone: Tone, text: impl Into<String>) {
         let text = crate::commands::local_keys(&text.into());
+        if crate::trial::told_by(&text) {
+            self.ctx.request_repaint();
+            return;
+        }
         if tone == Tone::Error {
             crate::report::log(&format!("editor: {text}"));
             crate::telemetry::record(
@@ -3756,6 +3765,7 @@ impl Editor {
             return Ok(());
         }
         if pressing && !picking && matches!(self.tool, Tool::Brush | Tool::Fill) {
+            self.scene.may_change()?;
             let erasing = self.tool == Tool::Brush && (e.eraser || self.is_on(Cmd::Eraser) == Some(true));
             match self.paint_target(erasing) {
                 Target::Here => {}

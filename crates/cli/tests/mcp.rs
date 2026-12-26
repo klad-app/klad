@@ -12,11 +12,16 @@ struct Session {
 
 impl Session {
     fn start(home: &Path, root: &Path) -> Self {
+        Self::start_with(home, root, &[])
+    }
+
+    fn start_with(home: &Path, root: &Path, env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_klad"))
             .args(["mcp", "--root"])
             .arg(root)
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -404,6 +409,48 @@ fn an_agent_is_told_when_a_picture_is_left_out_of_what_it_sees() {
     assert!(
         exported.contains("note: the picture gone.png"),
         "and so does any other command: {exported}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_app_is_told_the_trial_ended_and_can_still_read_look_and_export() {
+    let dir = scratch("trial");
+    let (home, root) = (dir.join("home"), dir.join("drawings"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let on = |now: &str| Session::start_with(&home, &root, &[("KLAD_EDITION", "trial"), ("KLAD_TRIAL_NOW", now)]);
+    let stroke = json!([{"op": "stroke", "layer": "l1", "path": "M10 10 L90 60"}]);
+    on("2027-01-04T10:00[Europe/Brussels]").text("new", json!({"drawing": "cat", "width": 200, "height": 120}));
+    ["2027-01-05T10:00[Europe/Brussels]", "2027-01-06T10:00[Europe/Brussels]"]
+        .iter()
+        .for_each(|now| drop(on(now).text("edit", json!({"drawing": "cat", "ops": stroke}))));
+    let doc = root.join("cat.klad/doc.json");
+    let before = std::fs::read(&doc).unwrap();
+    let mut s = on("2027-01-09T10:00[Europe/Brussels]");
+    [
+        ("new", json!({"drawing": "dog"})),
+        ("edit", json!({"drawing": "cat", "ops": stroke})),
+        ("run", json!({"command": "undo", "drawing": "cat"})),
+    ]
+    .into_iter()
+    .for_each(|(tool, arguments)| {
+        let said = s.refused(tool, arguments);
+        assert!(
+            said.contains("The klad trial has ended")
+                && said.contains("not an error to fix or retry")
+                && said.contains("https://klad.studio/pricing?from=trial"),
+            "{tool}: {said}"
+        );
+    });
+    assert_eq!(std::fs::read(&doc).unwrap(), before);
+    assert!(!root.join("dog.klad").exists());
+    s.text("read", json!({"drawing": "cat", "what": "layers"}));
+    let (failed, _) = s.call("look", json!({"drawing": "cat"}));
+    assert!(!failed);
+    s.text(
+        "run",
+        json!({"command": "export", "drawing": "cat", "args": ["-o", "cat.png"]}),
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
