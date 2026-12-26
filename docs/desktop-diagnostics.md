@@ -1,4 +1,4 @@
-_Last updated: 2026-12-26 20:30_
+_Last updated: 2026-12-26 21:10_
 
 # Desktop diagnostics
 
@@ -28,7 +28,7 @@ One failure may produce both a panic and a process exit. Native macOS crashes ca
 Reports are marked `synthetic` when one of these is true:
 
 - the version has a dash (a test version such as `1.0.9-test`)
-- `KLAD_SYNTHETIC=1` is set where klad starts
+- `KLAD_SYNTHETIC=1` is set where klad starts, or was set when it was built (`KLAD_SYNTHETIC=1 just app trial`; a run of the `release` workflow by hand does it)
 - the file `telemetry/synthetic` exists in klad's settings folder. This is the one to use on a computer we test on, because an app opened from the Dock or by an agent app does not see the variable: `mkdir -p ~/Library/Application\ Support/klad/telemetry && touch ~/Library/Application\ Support/klad/telemetry/synthetic`, or `%APPDATA%\klad\telemetry\synthetic` on Windows.
 
 Debug builds send nothing.

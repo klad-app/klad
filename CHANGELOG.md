@@ -1,5 +1,7 @@
 # Changelog
-## Unreleased
+## 1.0.9
+
+Drawings built from large moving layers now show in the editor as they do in the export. And klad also comes as a trial: the complete app, free for three days of drawing.
 
 ### Added
 

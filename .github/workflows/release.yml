@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: A test version with a dash (for example 0.0.0-test.1); the Windows build goes into the bucket under it and releases.json stays as it is
+        description: A test version with a dash (for example 0.0.0-test.1); the Windows build and its trial go into the bucket under it, and releases.json and releases-trial.json stay as they are
         required: true
         type: string
 
@@ -41,6 +41,7 @@ jobs:
             exit 1
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
+          [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || echo "KLAD_SYNTHETIC=1" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -54,7 +55,7 @@ jobs:
         with:
           key: x86_64-pc-windows-msvc
           cache-on-failure: true
-      - name: Build
+      - name: Build klad and its trial
         env:
           KLAD_POSTHOG_TOKEN: ${{ secrets.KLAD_POSTHOG_TOKEN }}
         run: |
@@ -63,7 +64,10 @@ jobs:
             echo "::warning::Desktop diagnostics disabled for this build"
           fi
           bash packaging/archive.sh x86_64-pc-windows-msvc dist 2>&1 | tee built.txt || { bash .github/failed.sh "Build" built.txt; exit 1; }
-          echo "STAGE=$(grep -E '\.zip$' built.txt | tail -1 | sed 's/\.zip$//')" >> "$GITHUB_ENV"
+          stage="$(grep -E '\.zip$' built.txt | tail -1 | sed 's/\.zip$//')"
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+          KLAD_EDITION=trial KLAD="$stage/klad.exe" bash packaging/archive.sh x86_64-pc-windows-msvc dist 2>&1 | tee trial.txt || { bash .github/failed.sh "Build of the trial" trial.txt; exit 1; }
+          echo "TRIAL_STAGE=$(grep -E '\.zip$' trial.txt | tail -1 | sed 's/\.zip$//')" >> "$GITHUB_ENV"
       - name: Inno Setup
         run: |
           [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup --version 6.4.3 -y --no-progress
@@ -72,19 +76,21 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - name: Sign klad.exe and klad-editor.exe
+      - name: Sign klad.exe and klad-editor.exe of both
         run: |
           set -o pipefail
-          bash packaging/windows/sign.sh "$STAGE/klad.exe" "$STAGE/klad-editor.exe" 2>&1 | tee sign.txt || { bash .github/failed.sh "Signing" sign.txt; exit 1; }
-      - name: The installer
+          bash packaging/windows/sign.sh "$STAGE/klad.exe" "$STAGE/klad-editor.exe" "$TRIAL_STAGE/klad.exe" "$TRIAL_STAGE/klad-editor.exe" 2>&1 | tee sign.txt || { bash .github/failed.sh "Signing" sign.txt; exit 1; }
+      - name: The installers
         run: |
           set -o pipefail
           bash packaging/windows/setup.sh "$STAGE" dist 2>&1 | tee setup.txt || { bash .github/failed.sh "The installer" setup.txt; exit 1; }
           echo "SETUP=$(tail -1 setup.txt)" >> "$GITHUB_ENV"
-      - name: The installer and klad are signed, install, put klad on the PATH and uninstall
+          KLAD_EDITION=trial bash packaging/windows/setup.sh "$TRIAL_STAGE" dist 2>&1 | tee trial-setup.txt || { bash .github/failed.sh "The installer of the trial" trial-setup.txt; exit 1; }
+          echo "TRIAL_SETUP=$(tail -1 trial-setup.txt)" >> "$GITHUB_ENV"
+      - name: Both are signed, the trial installs, klad installs over it, is on the PATH and uninstalls
         run: |
           set -o pipefail
-          bash packaging/windows/check-install.sh "$SETUP" 2>&1 | tee check.txt || { bash .github/failed.sh "The installer check" check.txt; exit 1; }
+          bash packaging/windows/check-install.sh "$TRIAL_SETUP" "$SETUP" 2>&1 | tee check.txt || { bash .github/failed.sh "The installer check" check.txt; exit 1; }
       - name: Into the bucket
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -93,7 +99,9 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           set -o pipefail
-          bash packaging/publish.sh "$VERSION" windows "$SETUP" 2>&1 | tee publish.txt || { bash .github/failed.sh "Into the bucket" publish.txt; exit 1; }
+          for setup in "$TRIAL_SETUP" "$SETUP"; do
+            bash packaging/publish.sh "$VERSION" windows "$setup" 2>&1 | tee publish.txt || { bash .github/failed.sh "Into the bucket" publish.txt; exit 1; }
+          done
 
   release:
     needs: [check, windows]

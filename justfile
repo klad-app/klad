@@ -22,6 +22,7 @@ compile:
 test:
     cargo test --workspace --no-fail-fast
     python3 docs/skill/drawkit.py --check
+    python3 -m unittest discover -s packaging
 
 lint:
     cargo fmt --all --check
@@ -30,8 +31,8 @@ lint:
 samples: compile
     for s in lantern ink-shapes bounce creature courier solids lemons ruin sign tree meadow paintover rig sprout ground lit-lantern lit-creature; do FORCE=1 bash samples/$s/build.sh >/dev/null || { echo "samples/$s failed" >&2; exit 1; }; echo "samples/$s"; done
 
-app:
-    bash packaging/macos/app.sh
+app edition="full":
+    KLAD_EDITION={{edition}} bash packaging/macos/app.sh
 
 release mode="run":
     @bash packaging/release.sh {{mode}}
@@ -39,8 +40,8 @@ release mode="run":
 update-key:
     bash packaging/macos/update-key.sh
 
-publish release=version:
-    bash packaging/publish.sh {{release}} macos dist/klad-{{version}}-macos.dmg
+publish release=version edition="full":
+    bash packaging/publish.sh {{release}} macos "dist/$(bash packaging/edition.sh {{edition}})-{{version}}-macos.dmg"
 
 unpublish release:
     bash packaging/publish.sh {{release}} --remove

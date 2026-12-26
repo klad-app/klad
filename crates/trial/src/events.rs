@@ -250,16 +250,19 @@ pub(crate) fn reporting() -> bool {
     played || token().is_some()
 }
 
-fn synthetic_for(version: &str, variable: Option<&str>, klad: Option<&Path>) -> bool {
+fn synthetic_for(version: &str, variables: [Option<&str>; 2], klad: Option<&Path>) -> bool {
     version.contains('-')
-        || variable.is_some_and(|v| !matches!(v.trim(), "" | "0"))
+        || variables.into_iter().flatten().any(|v| !matches!(v.trim(), "" | "0"))
         || klad.is_some_and(|k| k.join("telemetry/synthetic").exists())
 }
 
 pub fn synthetic() -> bool {
     synthetic_for(
         env!("CARGO_PKG_VERSION"),
-        std::env::var("KLAD_SYNTHETIC").ok().as_deref(),
+        [
+            option_env!("KLAD_SYNTHETIC"),
+            std::env::var("KLAD_SYNTHETIC").ok().as_deref(),
+        ],
         crate::places::config().map(|c| c.join("klad")).as_deref(),
     )
 }
@@ -289,13 +292,14 @@ mod tests {
     #[test]
     fn our_own_builds_and_machines_are_synthetic() {
         let dir = std::env::temp_dir().join(format!("klad-synthetic-{}", std::process::id()));
-        assert!(!synthetic_for("1.0.9", None, Some(&dir)));
-        assert!(!synthetic_for("1.0.9", Some("0"), None));
-        assert!(synthetic_for("1.0.9", Some("1"), None));
-        assert!(synthetic_for("1.0.9-test", None, None), "a test version");
+        assert!(!synthetic_for("1.0.9", [None; 2], Some(&dir)));
+        assert!(!synthetic_for("1.0.9", [Some(""), Some("0")], None));
+        assert!(synthetic_for("1.0.9", [Some("1"), None], None), "a build for a test");
+        assert!(synthetic_for("1.0.9", [None, Some("1")], None));
+        assert!(synthetic_for("1.0.9-test", [None; 2], None), "a test version");
         std::fs::create_dir_all(dir.join("telemetry")).unwrap();
         std::fs::write(dir.join("telemetry/synthetic"), "").unwrap();
-        assert!(synthetic_for("1.0.9", None, Some(&dir)), "a marked machine");
+        assert!(synthetic_for("1.0.9", [None; 2], Some(&dir)), "a marked machine");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

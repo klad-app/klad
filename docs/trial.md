@@ -1,4 +1,4 @@
-_Last updated: 2026-12-26 20:30_
+_Last updated: 2026-12-26 21:10_
 
 # The trial
 
@@ -76,6 +76,22 @@ Use the EU desktop project in PostHog, dashboard **Trial**. Every count is the t
 3. Many with day 3, few `trial_converted`: they like it and the price is wrong. `trial_reason_given` and `trial_buy_clicked` with `place` `ended` say more.
 4. Many with day 3, many `trial_converted`: paying before trying was the obstacle.
 
+The dashboard has these insights, all trends of the total count over the last 90 days with the filter `synthetic` is not `true`. A ratio is a formula shown as one number, which divides the totals of the period.
+
+| Insight | Series |
+|---|---|
+| From trial to klad | `trial_started`; `trial_day_used` with `day` 1, 2 and 3; `trial_converted` |
+| Came back | `trial_day_used` with `day` 2 / with `day` 1 |
+| Used the whole trial | `trial_day_used` with `day` 3 / with `day` 1 |
+| Bought after the whole trial | `trial_converted` / `trial_day_used` with `day` 3 |
+| What stopped them from buying | `trial_reason_given` by `reason` |
+| Clicks on Get klad | `trial_buy_clicked` by `place` |
+| What they did in the trial | `trial_agent_worked`; `trial_person_edited`; `trial_person_changed_agent_work`; `trial_exported`; `trial_ended` |
+| Which agent drew first | `trial_agent_worked` by `agent` |
+| Does the trial start | `editor_launched` and `editor_ready` with `edition` `trial`, by `$os` |
+
+Unique users, funnels and retention don't work here, because every event has its own ID.
+
 Read them with care:
 
 - They cover only people who shared their usage. People in countries where the box starts unticked will be underrepresented, so compare the counts with each other, never with the number of downloads.
@@ -87,6 +103,16 @@ Read them with care:
 Both editions share one version number, bundle identifier and Windows app ID. The full app installs over the trial, keeps settings, recent drawings and connected agents, and never reads the trial's state to decide anything.
 
 A trial asks `https://klad.studio/api/appcast/trial/<major>` for updates and the full app asks `https://klad.studio/api/appcast/<major>`, both with `?os=windows` on Windows. An update keeps the days that were used.
+
+`just release` makes and publishes both for every platform (`CONTRIBUTING.md`, Releases):
+
+| | Full app | Trial |
+|---|---|---|
+| Mac | `klad-<version>-macos.dmg` | `klad-trial-<version>-macos.dmg` |
+| Windows | `klad-<version>-windows-x86_64-setup.exe` | `klad-trial-<version>-windows-x86_64-setup.exe` |
+| List in the bucket | `releases.json` | `releases-trial.json` |
+
+Both lists have the same shape. Each build is asked for its edition (`klad trial --json`) before it is packed and after it is installed, so a trial can't get the full app's name or the other way round.
 
 ## Trying it
 

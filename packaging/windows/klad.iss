@@ -2,6 +2,7 @@
 #define Numeric GetEnv("KLAD_NUMERIC")
 #define Stage GetEnv("KLAD_STAGE")
 #define Out GetEnv("KLAD_OUT")
+#define Setup GetEnv("KLAD_SETUP")
 
 [Setup]
 AppId={{079E2BD6-EB52-4773-9906-FD96CB485E0F}
@@ -20,7 +21,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir={#Out}
-OutputBaseFilename=klad-{#Version}-windows-x86_64-setup
+OutputBaseFilename={#Setup}
 SetupIconFile=..\icon\klad.ico
 UninstallDisplayIcon={app}\klad-editor.exe
 UninstallDisplayName=klad

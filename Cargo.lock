@@ -2572,7 +2572,7 @@ dependencies = [
 
 [[package]]
 name = "klad-app"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -2608,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "klad-brush"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2624,7 +2624,7 @@ dependencies = [
 
 [[package]]
 name = "klad-cli"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "anyhow",
  "clap",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "klad-core"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "anyhow",
  "libm",
@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "klad-render"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2704,7 +2704,7 @@ dependencies = [
 
 [[package]]
 name = "klad-trial"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "jiff",
  "serde",

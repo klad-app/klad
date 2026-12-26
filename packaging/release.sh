@@ -58,7 +58,7 @@ If it was a hiccup, start it again with: gh run rerun $id --failed -R $slug"
 }
 
 shelf() {
-  bash packaging/publish.sh "$version" --show | python3 -c '
+  bash packaging/publish.sh "$version" --show "$1" | python3 -c '
 import json, sys
 for release in json.load(sys.stdin).get("releases", []):
     if release.get("version") == sys.argv[1]:
@@ -101,7 +101,7 @@ preflight() {
     command -v "$tool" >/dev/null || die "$tool is not installed (brew install $tool)"
   done
   [ "${KLAD_SITE:-https://klad.studio}" = https://klad.studio ] || die "KLAD_SITE is $KLAD_SITE; a release is for https://klad.studio"
-  unset KLAD_SIGN KLAD_DMG KLAD_MAC_TARGETS
+  unset KLAD KLAD_EDITION KLAD_SYNTHETIC KLAD_SIGN KLAD_DMG KLAD_MAC_TARGETS
   clean
 
   echo "git and GitHub"
@@ -154,7 +154,7 @@ preflight() {
   for name in R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
     secret klad-r2 "$name" || die "$name is not in the keychain: security add-generic-password -s klad-r2 -a $name -w"
   done
-  shelf >/dev/null || die "the bucket cannot be read"
+  shelf full >/dev/null && shelf trial >/dev/null || die "the bucket cannot be read"
   key="${KLAD_POSTHOG_TOKEN-unset}"
   if [ "$key" = unset ]; then
     secret klad-desktop KLAD_POSTHOG_TOKEN || die "the diagnostics token is not in the keychain, so the app would send no error reports: security add-generic-password -s klad-desktop -a KLAD_POSTHOG_TOKEN -w (or KLAD_POSTHOG_TOKEN=off just release)"
@@ -171,9 +171,9 @@ confirm() {
   echo
   echo "This will, without asking again:"
   [ "$merged" = 1 ] || echo "  - push $branch, open its pull request and merge it into main"
-  echo "  - test, build, sign and notarise the Mac app"
-  echo "  - put it on klad.studio, where people's klad offers it as an update"
-  echo "  - push the tag $tag, which releases the notes on GitHub$([ "$windows" != yes ] || echo " and the Windows version")"
+  echo "  - test, build, sign and notarise the Mac app and its trial"
+  echo "  - put both on klad.studio, where people's klad offers its own edition as an update"
+  echo "  - push the tag $tag, which releases the notes on GitHub$([ "$windows" != yes ] || echo " and the Windows version and its trial")"
   echo
   printf 'Type %s to start: ' "$version"
   read -r answer </dev/tty
@@ -217,23 +217,33 @@ settle() {
   [ "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" = "$version" ] || die "main is no longer at $version"
 }
 
+image() {
+  echo "$root/dist/$(bash packaging/edition.sh "$1")-$version-macos.dmg"
+}
+
 build() {
-  if [ -f "$dmg" ] && [ "$(cat "$state/built" 2>/dev/null || true)" = "$commit $(shasum -a 256 "$dmg" | cut -d' ' -f1)" ]; then
+  local dmg built="$state/built-$1"
+  dmg="$(image "$1")"
+  if [ -f "$dmg" ] && [ "$(cat "$built" 2>/dev/null || true)" = "$commit $(shasum -a 256 "$dmg" | cut -d' ' -f1)" ]; then
     echo "$dmg is already built from this commit"
   else
-    just app
+    just app "$1"
     xcrun stapler validate "$dmg" >/dev/null || die "$dmg is not notarised"
     clean
-    echo "$commit $(shasum -a 256 "$dmg" | cut -d' ' -f1)" >"$state/built"
+    echo "$commit $(shasum -a 256 "$dmg" | cut -d' ' -f1)" >"$built"
   fi
 }
 
 publish() {
-  if shelf | grep -qx "macos $(shasum -a 256 "$dmg" | cut -d' ' -f1)"; then
+  if shelf "$1" | grep -qx "macos $(shasum -a 256 "$(image "$1")" | cut -d' ' -f1)"; then
     echo "klad.studio already has this disk image"
   else
-    just publish
+    just publish "$version" "$1"
   fi
+}
+
+listed() {
+  shelf "$1" | grep "^$2 " >/dev/null || die "klad.studio has no $2 file of $version for the $1 edition"
 }
 
 put_tag() {
@@ -258,7 +268,6 @@ main() {
   fi
   confirm
   state="$root/dist/release-$version"
-  dmg="$root/dist/klad-$version-macos.dmg"
   mkdir -p "$state"
   exec > >(tee -a "$state/release.log") 2>&1
   caffeinate -i -s -w $$ &
@@ -269,19 +278,25 @@ main() {
     begin "Testing on this Mac"
     tested
     begin "Building the Mac app"
-    build
+    build full
+    begin "Building the Mac trial"
+    build trial
     begin "Waiting for the tests of main on GitHub"
     wait_for "$commit" push check build
+    begin "Putting the Mac trial on klad.studio"
+    publish trial
     begin "Putting the Mac app on klad.studio"
-    publish
+    publish full
     begin "Tagging $tag"
     put_tag
   fi
   begin "Waiting for the release on GitHub"
   wait_for "$commit" push release
   gh release view "$tag" -R "$slug" >/dev/null || die "GitHub has no release $tag"
-  shelf | grep -q '^macos ' || die "klad.studio has no Mac version of $version"
-  [ "$windows" != yes ] || shelf | grep -q '^windows ' || die "klad.studio has no Windows version of $version"
+  for edition in full trial; do
+    listed "$edition" macos
+    [ "$windows" != yes ] || listed "$edition" windows
+  done
 
   finished=1
   begin "klad $version is out"
