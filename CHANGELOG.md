@@ -1,4 +1,10 @@
 # Changelog
+## Unreleased
+
+### Fixed
+
+- The editor shows a moving vector layer the way the export does. A vector layer or shape with keys, or one in a group with keys, was drawn once at its resting place, cut off at the edge of the canvas and then slid along, so a drawing built from large moving layers could open as a black canvas with a few shapes on it. Keyed shapes stood still, and stepping to another frame could leave out a group's move. The brush now also draws where you see it on a layer that has moved.
+
 ## 1.0.8
 
 Better drawings from your agent: a shorter drawing skill, and a new one for hands.

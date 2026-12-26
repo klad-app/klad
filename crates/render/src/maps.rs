@@ -629,7 +629,7 @@ fn tinted(
             let mut raster = match (rasters.get(&cel.id), layer.kind()) {
                 (Some(r), _) => r.clone(),
                 (None, Kind::Vector) => crate::rasterize_nodes_at(
-                    &klad_core::doc::nodes_at(&cel.nodes, frame),
+                    &doc.vector_at(&cel.id, frame).map_or(Vec::new(), |p| p.nodes()),
                     doc.canvas.width,
                     doc.canvas.height,
                     detail,

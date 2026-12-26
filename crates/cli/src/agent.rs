@@ -299,7 +299,7 @@ pub fn onion_layers(bundle: &Bundle, look: &Look) -> Result<Vec<String>> {
 pub fn onions(bundle: &Bundle, frame: u32, layers: &[String], look: &Look, brushes: &BrushSet) -> Result<Onions> {
     let plan = onion::plan(&bundle.doc, frame, layers, &look.onion);
     let ghosts = crate::layers::load_cels(bundle, brushes, &onion::needed(&bundle.doc, &plan))?;
-    Ok(onion::build(&bundle.doc, &plan, &ghosts))
+    onion::build(&bundle.doc, &plan, &ghosts)
 }
 
 fn paint_marks(bundle: &Bundle, layers: &[Layer], frame: u32, out: &mut Vec<Mark>) -> Result<()> {

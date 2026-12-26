@@ -46,7 +46,7 @@ use klad_core::rng::{FNV_OFFSET, fnv};
 use onion::Onions;
 use rayon::prelude::*;
 use skia_safe::{
-    AlphaType, BlendMode, Canvas, Color4f, ColorSpace, ColorType, Data, FilterMode, IRect, Image, ImageInfo,
+    AlphaType, BlendMode, Canvas, Color4f, ColorSpace, ColorType, Data, FilterMode, IRect, Image, ImageInfo, Matrix,
     MipmapMode, Paint, Pixmap, Rect, SamplingOptions, canvas::SaveLayerRec, image::CachingHint, images, png_encoder,
     surfaces,
 };
@@ -253,6 +253,13 @@ pub struct Swap<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub struct Home {
+    matrix: Matrix,
+    area: Option<IRect>,
+    sampling: Option<SamplingOptions>,
+}
+
+#[derive(Clone, Copy)]
 pub struct Ctx<'a> {
     pub frame: u32,
     pub rasters: &'a Rasters,
@@ -264,6 +271,7 @@ pub struct Ctx<'a> {
     pub doc: Option<&'a Document>,
     pub references: bool,
     pub detail: f32,
+    pub home: Option<Home>,
 }
 
 impl<'a> Ctx<'a> {
@@ -279,6 +287,7 @@ impl<'a> Ctx<'a> {
             doc: None,
             references: false,
             detail: 1.0,
+            home: None,
         }
     }
 
@@ -344,8 +353,30 @@ fn draw_onions<'a>(canvas: &Canvas, layers: impl Iterator<Item = &'a Layer>, ctx
         return Ok(());
     };
     layers
-        .filter_map(|l| onions.get(&l.id))
-        .try_for_each(|r| draw_raster(canvas, r, ctx))
+        .filter_map(|l| onions.get(&l.id).map(|r| (l.kind(), r)))
+        .try_for_each(|(kind, r)| match kind {
+            Kind::Vector => draw_placed(canvas, r, ctx),
+            _ => draw_raster(canvas, r, ctx),
+        })
+}
+
+fn draw_placed(canvas: &Canvas, raster: &Raster, ctx: Ctx) -> Result<()> {
+    let Some(home) = ctx.home else {
+        return draw_raster(canvas, raster, ctx);
+    };
+    canvas.save();
+    canvas.set_matrix(&home.matrix.into());
+    let drawn = draw_raster(
+        canvas,
+        raster,
+        Ctx {
+            area: home.area,
+            sampling: home.sampling,
+            ..ctx
+        },
+    );
+    canvas.restore();
+    drawn
 }
 
 fn occupied_in(raster: &Raster, window: IRect) -> bool {
@@ -506,7 +537,10 @@ pub(crate) fn draw_layer(canvas: &Canvas, layer: &Layer, ctx: Ctx) -> Result<()>
 }
 
 fn device_space(canvas: &Canvas) -> Space {
-    let matrix = canvas.local_to_device_as_3x3();
+    space_of(&canvas.local_to_device_as_3x3())
+}
+
+fn space_of(matrix: &Matrix) -> Space {
     Space {
         scale: matrix.scale_x().abs().max(1e-6),
         tx: matrix.translate_x(),
@@ -570,11 +604,20 @@ fn offscreen(window: IRect, canvas: &Canvas, ctx: Ctx, draw: &dyn Fn(&Canvas, Ct
     inner.translate((-window.left as f32, -window.top as f32));
     inner.concat(&canvas.local_to_device_as_3x3());
     let area = ctx.area.map(|_| canvas_rect(window, device_space(canvas)));
+    let home = ctx.home.map(|home| Home {
+        matrix: Matrix::concat(
+            &Matrix::translate((-window.left as f32, -window.top as f32)),
+            &home.matrix,
+        ),
+        area: home.area.map(|_| canvas_rect(window, space_of(&home.matrix))),
+        ..home
+    });
     draw(
         inner,
         Ctx {
             area,
             flat: true,
+            home,
             ..ctx
         },
     )?;
@@ -775,6 +818,56 @@ fn draw_paint_cel(canvas: &Canvas, cel: &str, ctx: Ctx) -> Result<()> {
     }
 }
 
+pub struct Moved {
+    matrix: Matrix,
+}
+
+impl Moved {
+    pub fn at(doc: &Document, path: &[usize], frame: u32) -> Option<Self> {
+        let (px, py) = (doc.canvas.width as f32 / 2.0, doc.canvas.height as f32 / 2.0);
+        (1..=path.len())
+            .filter_map(|n| {
+                let layer = doc.locate_path(&path[..n])?;
+                let moved = layer.keyed(frame).1?;
+                let (x, y) = match layer.grid_only() {
+                    true => (moved.x.round(), moved.y.round()),
+                    false => (moved.x, moved.y),
+                };
+                let mut own = Matrix::translate((x + px, y + py));
+                own.pre_rotate(moved.rotate, None);
+                own.pre_scale((moved.sx, moved.sy), None);
+                own.pre_translate((-px, -py));
+                Some(own)
+            })
+            .reduce(|outer, own| Matrix::concat(&outer, &own))
+            .map(|matrix| Self { matrix })
+    }
+
+    pub fn back(&self, (x, y): (f32, f32)) -> Option<(f32, f32)> {
+        self.matrix.invert().map(|m| {
+            let p = m.map_point((x, y));
+            (p.x, p.y)
+        })
+    }
+
+    pub fn tiles(&self, tiles: impl IntoIterator<Item = usize>, cols: usize, rows: usize) -> Vec<usize> {
+        let shown: std::collections::BTreeSet<usize> = tiles
+            .into_iter()
+            .flat_map(|i| {
+                let cell = Rect::from_xywh(
+                    (i % cols * TILE) as f32,
+                    (i / cols * TILE) as f32,
+                    TILE as f32,
+                    TILE as f32,
+                );
+                let at = self.matrix.map_rect(cell).0.with_outset((2.0, 2.0));
+                tiles_in(cols, rows, skia_safe::RoundOut::<IRect>::round_out(&at))
+            })
+            .collect();
+        shown.into_iter().collect()
+    }
+}
+
 fn draw_content(canvas: &Canvas, layer: &Layer, ctx: Ctx) -> Result<()> {
     let Some(moved) = layer.keyed(ctx.frame).1 else {
         return draw_unmoved(canvas, layer, ctx);
@@ -787,6 +880,11 @@ fn draw_content(canvas: &Canvas, layer: &Layer, ctx: Ctx) -> Result<()> {
         true => (moved.x.round(), moved.y.round()),
         false => (moved.x, moved.y),
     };
+    let home = ctx.home.or(Some(Home {
+        matrix: canvas.local_to_device_as_3x3(),
+        area: ctx.area,
+        sampling: ctx.sampling,
+    }));
     canvas.save();
     canvas.translate((x + pivot.0, y + pivot.1));
     canvas.rotate(moved.rotate, None);
@@ -800,6 +898,7 @@ fn draw_content(canvas: &Canvas, layer: &Layer, ctx: Ctx) -> Result<()> {
                 .sampling
                 .unwrap_or(SamplingOptions::new(FilterMode::Linear, MipmapMode::None)),
         }),
+        home,
         ..ctx
     };
     let drawn = draw_unmoved(canvas, layer, whole);
@@ -816,7 +915,7 @@ fn draw_unmoved(canvas: &Canvas, layer: &Layer, ctx: Ctx) -> Result<()> {
             layer
                 .content_at(ctx.frame)
                 .map_or(Ok(()), |cel| match ctx.rasters.get(&cel.id) {
-                    Some(r) => draw_raster(canvas, r, ctx),
+                    Some(r) => draw_placed(canvas, r, ctx),
                     None => vector::draw_nodes(canvas, &klad_core::doc::nodes_at(&cel.nodes, ctx.frame)),
                 })
         }
@@ -1268,6 +1367,7 @@ pub fn compose_tile(items: &[TileItem], job: &TileJob) -> Result<Vec<half::f16>>
         doc: Some(job.doc),
         references: job.references,
         detail: 1.0,
+        home: None,
     };
     units(items).into_iter().try_for_each(|unit| match unit {
         Unit::Pixels { tile, opacity, blend } => {
@@ -1816,7 +1916,7 @@ mod tests {
         ]);
         let plan = onion::plan(&doc, 1, &onion::animated(&doc), &onion::Onion::default());
         assert_eq!(plan.len(), 1);
-        let onions = onion::build(&doc, &plan, &rasters);
+        let onions = onion::build(&doc, &plan, &rasters).unwrap();
         let full = compose_view(&doc, 1, &rasters, View::scaled(1.0), None, Some(&onions)).unwrap();
         let plain = compose(&doc, 1, &rasters, View::scaled(1.0)).unwrap();
         let before = full.pixel(216 - 176, 32);

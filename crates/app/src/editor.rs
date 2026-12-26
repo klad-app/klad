@@ -3617,10 +3617,7 @@ impl Editor {
             .collect();
         let ops = vector::pinned(doc, &edits)?;
         let (next, _) = apply_all(doc, &ops)?;
-        let nodes = match next.locate(&cel) {
-            Some(Loc::Cel(p, c)) => next.layer_at(&p).cels()[c].nodes.clone(),
-            _ => Vec::new(),
-        };
+        let nodes = next.vector_at(&cel, self.scene.frame).map_or(Vec::new(), |p| p.nodes());
         let preview = match next.item(&id) {
             Some(Item::Node(_, _, n)) => pathedit::from_shape(&n.shape).unwrap_or_default(),
             _ => Vec::new(),
@@ -3814,6 +3811,13 @@ impl Editor {
             self.say(Tone::Info, format!("{why}; draw again in a moment"));
             return Ok(());
         }
+        let c = match self.tool {
+            Tool::Brush if !picking => {
+                let (x, y) = self.scene.onto_active((c.x, c.y));
+                vec2(x, y)
+            }
+            _ => c,
+        };
         match (self.tool, e.phase) {
             (_, Phase::Down) if !was_focused || !on_canvas || self.navigating => {}
             (_, Phase::Down) if picking => self.pick_colour(c, self.modifiers.shift)?,
