@@ -7411,6 +7411,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 Used by:
 - aho-corasick 1.1.5 (https://github.com/BurntSushi/aho-corasick)
 - byteorder-lite 0.1.0 (https://github.com/image-rs/byteorder-lite)
+- jiff-core 1.1.1 (https://github.com/BurntSushi/jiff)
+- jiff-tzdb-platform 1.0.0 (https://github.com/BurntSushi/jiff)
+- jiff-tzdb 1.0.0 (https://github.com/BurntSushi/jiff)
+- jiff 1.1.1 (https://github.com/BurntSushi/jiff)
 - memchr 2.8.3 (https://github.com/BurntSushi/memchr)
 - walkdir 2.5.0 (https://github.com/BurntSushi/walkdir)
 
