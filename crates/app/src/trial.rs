@@ -1,6 +1,6 @@
 use crate::theme::{self, Hint};
-use crate::widgets::{card_frame, ghost_button, primary_button, secondary_button};
-use egui::RichText;
+use crate::widgets::{card_frame, consent_box, ghost_button, primary_button, privacy_note, secondary_button};
+use egui::{Align, Layout, RichText, UiBuilder, vec2};
 use klad_trial::{By, Edit, Ended, Moment, Place, Reason, Status, Trial};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,9 +9,14 @@ use std::time::{Duration, Instant};
 
 const FRESH: Duration = Duration::from_secs(1);
 const WINDOW: f32 = 460.0;
-pub const SHARE: &str =
-    "Share anonymous trial usage, such as \"came back on day 2\". Never your drawings, files or prompts.";
-const PRIVACY: &str = "https://klad.studio/privacy#app";
+const STRIP: f32 = 68.0;
+const STRIP_NARROW: f32 = 84.0;
+const ANSWER: f32 = 96.0;
+pub const SHARE: &str = "Share anonymous trial usage";
+const SHARE_ASKED: &str = "Share anonymous trial usage?";
+const SUCH_AS: &str = "Such as \u{201C}came back on day 2\u{201D}. Never your drawings, files or prompts.";
+const SENT: &str = "days used, whether your agent or you drew, and whether you exported, with klad's version and your system; no ID that follows you";
+const LATER: &str = "Settings > Updates changes this at any time";
 const WHY: &str = "What stopped you from buying klad?";
 const SENDS: &str = "Optional. A click sends your answer with klad's version and your system, and nothing about who you are. It is sent even if you share nothing else.";
 const ENDED: &str = "Your free trial has ended. Everything you made is still yours: you can open, view and export it at any time. To keep drawing, get klad.";
@@ -199,40 +204,59 @@ pub fn buying(place: Place) -> String {
 }
 
 pub fn share_box(ui: &mut egui::Ui, on: &mut bool) -> bool {
-    let changed = ui
-        .checkbox(on, SHARE)
-        .hint("days used, whether your agent or you drew, and whether you exported, with klad's version and your system; no ID that follows you")
-        .changed();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
-        ui.hyperlink_to("Privacy policy", PRIVACY);
-    });
-    changed
+    consent_box(ui, on, SHARE, SUCH_AS, Some(SENT))
 }
 
-pub fn ask(ui: &mut egui::Ui, answer: &mut Option<bool>) {
-    if !unasked() {
+pub fn ask(ui: &mut egui::Ui, wide: f32) {
+    if !asks() {
         return;
     }
-    let mut on = answer.unwrap_or_else(ticked);
-    let mut save = false;
-    crate::widgets::card(ui, |ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            save = ui
-                .add(secondary_button("Save"))
-                .hint("keep this choice; Settings > Updates changes it at any time")
-                .clicked();
-            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                share_box(ui, &mut on);
-            });
-        });
-    });
-    ui.add_space(theme::space::LG);
-    *answer = Some(on);
-    if save {
-        choose(on);
+    let asking = unasked();
+    let tall = match ui.available_width() < wide {
+        true => STRIP_NARROW,
+        false => STRIP,
+    };
+    let answer = egui::Panel::bottom("trial sharing")
+        .resizable(false)
+        .exact_size(tall)
+        .frame(egui::Frame::new().fill(theme::PANEL))
+        .show_collapsible(ui, &mut asking.clone(), |ui| strip(ui, wide))
+        .and_then(|shown| shown.inner);
+    if let Some(share) = answer.filter(|_| asking) {
+        choose(share);
     }
+}
+
+fn strip(ui: &mut egui::Ui, wide: f32) -> Option<bool> {
+    let all = ui.max_rect();
+    let margin = ((all.width() - wide) / 2.0).max(theme::space::LG);
+    let row = all.shrink2(vec2(margin, theme::space::LG));
+    let (mut words, answers) = row.split_left_right_at_x(row.right() - 2.0 * ANSWER - theme::space::SM);
+    words.max.x -= theme::space::LG;
+    ui.scope_builder(
+        UiBuilder::new().max_rect(words).layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.label(RichText::new(SHARE_ASKED).font(theme::semibold(theme::BODY)));
+            privacy_note(ui, SUCH_AS).hint(SENT);
+        },
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(answers)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            [("Don't share", false), ("Share", true)]
+                .into_iter()
+                .filter(|(words, _)| {
+                    ui.add(secondary_button(*words).min_size(vec2(ANSWER, theme::CONTROL)))
+                        .hint(LATER)
+                        .clicked()
+                })
+                .map(|(_, share)| share)
+                .last()
+        },
+    )
+    .inner
 }
 
 fn get_klad(ui: &mut egui::Ui, made: egui::Button<'_>, place: Place) {
@@ -262,7 +286,7 @@ fn why(ui: &mut egui::Ui) {
     let clicked = Reason::ALL
         .into_iter()
         .filter(|reason| {
-            ui.add(secondary_button(reason.words()).min_size(egui::vec2(WINDOW, 0.0)))
+            ui.add(secondary_button(reason.words()).min_size(vec2(WINDOW, 0.0)))
                 .clicked()
         })
         .last();
@@ -305,7 +329,7 @@ pub fn line(ui: &mut egui::Ui) {
 
 pub fn line_at_the_right(ui: &mut egui::Ui) {
     if on() {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), parts);
+        ui.with_layout(Layout::right_to_left(Align::Center), parts);
     }
 }
 

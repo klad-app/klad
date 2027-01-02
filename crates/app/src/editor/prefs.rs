@@ -60,6 +60,7 @@ impl Section {
 
 const SIDEBAR: f32 = 160.0;
 const LABELS: f32 = 150.0;
+const REPORTS: &str = "Klad sends launch, system, GPU and error details to PostHog in the EU. Drawings, file paths and logs stay on your computer.";
 
 pub(super) fn grid(ui: &mut egui::Ui, id: &str, rows: impl FnOnce(&mut egui::Ui)) {
     egui::Grid::new(id)
@@ -71,6 +72,15 @@ pub(super) fn grid(ui: &mut egui::Ui, id: &str, rows: impl FnOnce(&mut egui::Ui)
 
 pub(super) fn row_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.label(RichText::new(text).color(theme::WEAK))
+}
+
+fn tall_row<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.vertical(|ui| ui.horizontal(|ui| row_label(ui, label)));
+    ui.vertical(|ui| {
+        ui.add_space((theme::CONTROL - theme::leading::BODY) / 2.0);
+        add(ui)
+    })
+    .inner
 }
 
 impl Editor {
@@ -320,21 +330,20 @@ impl Editor {
             ui.vertical(|ui| self.update_rows(ui));
             ui.end_row();
             if let Some(mut enabled) = crate::telemetry::enabled() {
-                row_label(ui, "Diagnostics");
-                ui.vertical(|ui| {
-                    if ui.checkbox(&mut enabled, "Share startup and error reports").changed()
-                        && let Err(error) = crate::telemetry::set_enabled(enabled) {
-                        self.say(Tone::Error, format!("Could not save your diagnostics preference: {error}"));
-                    }
-                    ui.label("Klad sends launch, system, GPU and error details to PostHog in the EU. Drawings, file paths and logs stay on your computer.");
-                    ui.hyperlink_to("Privacy policy", "https://klad.studio/privacy#app");
+                let changed = tall_row(ui, "Diagnostics", |ui| {
+                    crate::widgets::consent_box(ui, &mut enabled, "Share startup and error reports", REPORTS, None)
                 });
+                if changed && let Err(error) = crate::telemetry::set_enabled(enabled) {
+                    self.say(
+                        Tone::Error,
+                        format!("Could not save your diagnostics preference: {error}"),
+                    );
+                }
                 ui.end_row();
             }
             if crate::trial::asks() {
-                row_label(ui, "Trial");
                 let mut share = crate::trial::shares() == Some(true);
-                let changed = ui.vertical(|ui| crate::trial::share_box(ui, &mut share)).inner;
+                let changed = tall_row(ui, "Trial", |ui| crate::trial::share_box(ui, &mut share));
                 if changed && !crate::trial::choose(share) {
                     self.say(Tone::Error, "Could not save your choice about sharing trial usage");
                 }

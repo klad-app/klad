@@ -1,11 +1,14 @@
 use super::*;
+use crate::widgets::PRIVACY_POLICY;
+
+const HARNESS_MARGIN: f32 = 8.0;
 
 #[test]
 fn onboarding_shares_only_after_get_started() {
     [(true, true), (false, false)].into_iter().for_each(|(ticked, want)| {
         let stage = Stage::reporting(&format!("onboarding-{ticked}"));
         let mut h = stage.open(None, false);
-        assert!(h.query_by_label(SHARE).is_some() && h.query_by_label("Privacy policy").is_some());
+        assert!(h.query_by_label(SHARE).is_some() && h.query_by_label(PRIVACY_POLICY).is_some());
         h.state_mut().welcome.as_mut().unwrap().share = ticked;
         h.run_steps(60);
         assert_eq!(
@@ -37,22 +40,54 @@ fn onboarding_that_is_skipped_shares_nothing_and_does_not_ask_again() {
 
 #[test]
 fn someone_with_settings_is_asked_once_in_the_start_window() {
-    let stage = Stage::reporting("start-ask");
-    let mut h = stage.home(None);
-    assert!(h.query_by_label(SHARE).is_some());
-    begin(None).unwrap().landed();
-    assert!(stage.queued().is_empty(), "a tick that nobody saved is no yes");
-    if h.state().sharing != Some(true) {
-        h.get_by_label(SHARE).click();
-        h.run_steps(2);
-    }
-    h.get_by_label("Save").click();
-    h.run_steps(3);
-    assert!(h.query_by_label(SHARE).is_none());
-    assert_eq!(stage.queued(), ["trial_started"]);
-    stage.start_klad();
-    let h = stage.home(None);
-    assert!(h.query_by_label(SHARE).is_none(), "asked once");
+    [("Share", true), ("Don't share", false)]
+        .into_iter()
+        .for_each(|(words, want)| {
+            let stage = Stage::reporting(&format!("start-ask-{want}"));
+            let mut h = stage.home(None);
+            assert!(h.query_by_label(SHARE_ASKED).is_some() && h.query_by_label(PRIVACY_POLICY).is_some());
+            begin(None).unwrap().landed();
+            assert_eq!(stage.state().share, None);
+            assert!(stage.queued().is_empty(), "a question without an answer is no yes");
+            h.get_by_label(words).click();
+            h.run_steps(30);
+            assert!(h.query_by_label(SHARE_ASKED).is_none());
+            assert_eq!(stage.state().share, Some(want));
+            assert_eq!(stage.queued().len(), usize::from(want));
+            stage.start_klad();
+            let h = stage.home(None);
+            assert!(h.query_by_label(SHARE_ASKED).is_none(), "asked once");
+        });
+}
+
+#[test]
+fn the_question_in_the_start_window_leaves_the_drawings_their_place() {
+    [(1280.0, STRIP), (700.0, STRIP_NARROW), (560.0, STRIP_NARROW)]
+        .into_iter()
+        .for_each(|(width, tall)| {
+            let stage = Stage::reporting(&format!("start-place-{width}"));
+            let mut h = stage.home(None);
+            h.set_size(vec2(width, 860.0));
+            h.run_steps(4);
+            let create = h.get_by_label("Create").rect();
+            let bottom = h.ctx.content_rect().bottom() - HARNESS_MARGIN;
+            ["Don't share", "Share", SHARE_ASKED, SUCH_AS, PRIVACY_POLICY]
+                .into_iter()
+                .for_each(|words| {
+                    let rect = h.get_by_label(words).rect();
+                    assert!(
+                        rect.top() > bottom - tall && rect.bottom() < bottom,
+                        "{words} at {width}: {rect:?} in {tall} above {bottom}"
+                    );
+                    assert!(
+                        create.bottom() < rect.top(),
+                        "{words} at {width}: {rect:?} over {create:?}"
+                    );
+                });
+            h.get_by_label("Don't share").click();
+            h.run_steps(30);
+            assert_eq!(h.get_by_label("Create").rect(), create, "an answer moves nothing");
+        });
 }
 
 #[test]

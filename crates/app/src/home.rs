@@ -90,7 +90,6 @@ pub(crate) struct Home {
     pub(crate) update: Option<crate::updates::Release>,
     pub(crate) update_open: bool,
     pub(crate) ended_open: bool,
-    pub(crate) sharing: Option<bool>,
     pub(crate) checking: Option<std::sync::mpsc::Receiver<updates::Checked>>,
     native_menus: bool,
     menus_built: Option<u64>,
@@ -169,7 +168,6 @@ impl Home {
             update: None,
             update_open: false,
             ended_open: false,
-            sharing: None,
             checking: None,
             native_menus: false,
             menus_built: None,
@@ -642,6 +640,7 @@ impl Home {
                 if since < crate::welcome::SHOWN {
                     ctx.request_repaint();
                 }
+                crate::trial::ask(ui, WIDTH);
                 let page = egui::Frame::central_panel(ui.style()).fill(theme::BG);
                 egui::CentralPanel::default().frame(page).show(ui, |ui| {
                     ui.multiply_opacity(crate::welcome::ease(since / crate::welcome::SHOWN));
@@ -676,7 +675,6 @@ impl Home {
                                 self.update_open = true;
                             }
                             ui.add_space(theme::space::XL);
-                            crate::trial::ask(ui, &mut self.sharing);
                             chosen = start.ui(ui, &mut self.settings);
                         });
                     });

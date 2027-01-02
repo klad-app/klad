@@ -260,6 +260,39 @@ pub fn secondary_text(text: impl Into<String>) -> RichText {
     RichText::new(text).color(theme::WEAK)
 }
 
+const PRIVACY: &str = "https://klad.studio/privacy#app";
+pub const PRIVACY_POLICY: &str = "Privacy\u{A0}policy";
+
+pub fn privacy_note(ui: &mut Ui, text: &str) -> Response {
+    ui.spacing_mut().interact_size.y = 0.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(space::XS, 0.0);
+        let note = ui.label(caption(text));
+        ui.hyperlink_to(RichText::new(PRIVACY_POLICY).size(theme::LABEL), PRIVACY);
+        note
+    })
+    .inner
+}
+
+pub fn consent_box(ui: &mut Ui, on: &mut bool, label: &str, note: &str, hint: Option<&str>) -> bool {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = space::XS / 2.0;
+        ui.spacing_mut().interact_size.y = theme::leading::BODY;
+        let hinted = |made: Response| match hint {
+            Some(words) => made.hint(words),
+            None => made,
+        };
+        let changed = hinted(ui.checkbox(on, label)).changed();
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+            ui.vertical(|ui| hinted(privacy_note(ui, note)));
+        });
+        changed
+    })
+    .inner
+}
+
 pub fn caption(text: impl Into<String>) -> RichText {
     RichText::new(text).size(theme::LABEL).color(theme::WEAK)
 }

@@ -51,12 +51,12 @@ Nothing is queued or sent before a yes.
 
 - Onboarding asks with a box above **Get started**. It is unticked in the EU, the EEA, the United Kingdom and Switzerland and ticked elsewhere. `crates/app/src/region.rs` has the list. klad decides from the system's region setting and time zone, never from an IP address. When either one points to a country on the list, or either one is unknown, the box is unticked.
 - The choice is kept when the person presses **Get started**. Skipping onboarding is a no.
-- Someone who already had klad settings gets the box once in the start window, with a **Save** button.
+- Someone who already had klad settings is asked once in the start window, in a strip at the bottom with **Don't share** and **Share**. Neither is chosen beforehand, in any country.
 - Settings > Updates changes the choice at any time. Turning it off clears what is waiting. An update never changes it.
 - A trial that is only used by an agent has nobody to ask, so it sends nothing.
 - What happened before the yes is not sent afterwards. `trial_ended` does sum up the whole trial.
 - `trial_reason_given` goes out on its own click, and the window says so.
-- `KLAD_NO_TELEMETRY=1` stops it all, and hides the boxes and the question.
+- `KLAD_NO_TELEMETRY=1` stops it all, and hides the boxes, the strip and the question.
 
 Commands and MCP calls only write to a queue (`telemetry/trial` in klad's config folder). The editor or a running `klad mcp` sends it, within a minute, and keeps it when the computer is offline.
 

@@ -326,7 +326,7 @@ fn trial_pictures() {
     shot(Some(&path), "2-ended-over-the-editor.png");
     shot(None, "3-ended-over-the-start.png");
     let asking = Stage::reporting("pictures-asking");
-    let ask = |welcomed: bool, name: &str, steps: usize| {
+    let ask = |welcomed: bool, width: f32, name: &str, steps: usize| {
         let settings = Settings {
             drawings: Some(asking.dir.display().to_string()),
             welcomed,
@@ -335,16 +335,26 @@ fn trial_pictures() {
         let mut home = Home::with(settings, None, None);
         home.begin(&egui::Context::default(), None);
         let mut h = Harness::builder()
-            .with_size(vec2(1200.0, 780.0))
+            .with_size(vec2(width, 780.0))
+            .with_pixels_per_point(2.0)
             .with_step_dt(1.0 / 30.0)
             .wgpu()
             .build_ui_state(|ui, home: &mut Home| home.frame(ui), home);
         h.run_steps(steps);
         h.render().unwrap().save(out.join(name)).unwrap();
     };
-    ask(false, "4-onboarding.png", 110);
-    ask(true, "5-start-asking.png", 8);
+    ask(false, 1200.0, "4-onboarding.png", 110);
+    ask(true, 1200.0, "5-start-asking.png", 8);
+    ask(true, 700.0, "5-start-asking-narrow.png", 8);
     choose(false);
     asking.use_up();
-    ask(true, "6-ended-with-the-question.png", 8);
+    ask(true, 1200.0, "6-ended-with-the-question.png", 8);
+    asking.start_klad();
+    let mut h = asking.home(Some(&path));
+    let editor = h.state_mut().editor.as_mut().unwrap();
+    editor.run_later(crate::commands::Cmd::Settings);
+    h.run_steps(4);
+    h.get_by_label_contains("Updates").click();
+    h.run_steps(8);
+    h.render().unwrap().save(out.join("7-settings.png")).unwrap();
 }
