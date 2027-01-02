@@ -338,6 +338,7 @@ impl Editor {
                     self.say_job(Tone::Error, crate::report::job_failed(&e.name, &why))
                 }
                 Outcome::Cancelled => self.say_job(Tone::Info, format!("{} cancelled", e.name)),
+                Outcome::TrialEnded => crate::trial::refuse(),
             }
         });
     }
@@ -399,7 +400,7 @@ impl Editor {
             let developer = self.settings.developer;
             [Cmd::Settings, Cmd::Numbers, Cmd::Palette]
                 .iter()
-                .filter(|cmd| developer || !commands::DEVELOPER.contains(cmd))
+                .filter(|cmd| commands::offered(**cmd, developer))
                 .for_each(|cmd| {
                     self.command_sized(ui, *cmd, None, icons.1, other);
                 });
@@ -432,7 +433,7 @@ impl Editor {
                 let developer = self.settings.developer;
                 [Cmd::Palette, Cmd::Numbers, Cmd::Settings]
                     .into_iter()
-                    .filter(|cmd| developer || !commands::DEVELOPER.contains(cmd))
+                    .filter(|cmd| commands::offered(*cmd, developer))
                     .for_each(|cmd| {
                         if self.command_button(ui, cmd, Some(cmd.menu())).clicked() {
                             ui.close();
@@ -456,6 +457,7 @@ impl Editor {
             commands::Item::Line => {
                 ui.separator();
             }
+            commands::Item::Run(cmd) if !commands::offered(cmd, true) => {}
             commands::Item::Run(cmd) => self.menu_entry(ui, cmd),
             commands::Item::Sub(title, inner) => {
                 ui.menu_button(title, |ui| scrolled_menu(ui, |ui| self.menu_items(ui, inner)));
@@ -603,6 +605,7 @@ impl Editor {
         static LINES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
         let lines = LINES.get_or_init(|| klad_core::notices::NOTICES.lines().collect());
         ui.label(RichText::new(format!("klad {}", crate::VERSION)).strong());
+        crate::trial::line(ui);
         self.update_rows(ui);
         ui.label("Source-available licence, copyright Indicode. The drawings you make are yours: you may sell them and use them in your own and your clients' commercial work. Built on the open source work listed below; klad licences prints the same.");
         ui.horizontal(|ui| {
@@ -1557,7 +1560,7 @@ impl Editor {
         let developer = self.settings.developer;
         let found: Vec<Cmd> = commands::rank(&state.query, &recent)
             .into_iter()
-            .filter(|c| developer || !commands::DEVELOPER.contains(c))
+            .filter(|c| commands::offered(*c, developer))
             .collect();
         let mut run = None;
         let modal = egui::Modal::new(Id::unique("palette")).show(ctx, |ui| {

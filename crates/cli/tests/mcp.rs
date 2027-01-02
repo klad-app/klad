@@ -12,11 +12,20 @@ struct Session {
 
 impl Session {
     fn start(home: &Path, root: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_klad"))
-            .args(["mcp", "--root"])
+        Self::start_with(home, root, &[])
+    }
+
+    fn start_with(home: &Path, root: &Path, env: &[(&str, &str)]) -> Self {
+        Self::start_from(Path::new(env!("CARGO_BIN_EXE_klad")), home, root, env)
+    }
+
+    fn start_from(klad: &Path, home: &Path, root: &Path, env: &[(&str, &str)]) -> Self {
+        let mut child = Command::new(klad)
+            .args(["mcp", "--client", "codex", "--root"])
             .arg(root)
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -405,5 +414,89 @@ fn an_agent_is_told_when_a_picture_is_left_out_of_what_it_sees() {
         exported.contains("note: the picture gone.png"),
         "and so does any other command: {exported}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_app_is_told_the_trial_ended_and_can_still_read_look_and_export() {
+    let dir = scratch("trial");
+    let (home, root) = (dir.join("home"), dir.join("drawings"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let on = |now: &str| Session::start_with(&home, &root, &[("KLAD_EDITION", "trial"), ("KLAD_TRIAL_NOW", now)]);
+    let stroke = json!([{"op": "stroke", "layer": "l1", "path": "M10 10 L90 60"}]);
+    on("2027-01-04T10:00[Europe/Brussels]").text("new", json!({"drawing": "cat", "width": 200, "height": 120}));
+    ["2027-01-05T10:00[Europe/Brussels]", "2027-01-06T10:00[Europe/Brussels]"]
+        .iter()
+        .for_each(|now| drop(on(now).text("edit", json!({"drawing": "cat", "ops": stroke}))));
+    let queue = ["Library/Application Support", ".config"]
+        .iter()
+        .map(|c| home.join(c).join("klad/telemetry/trial"))
+        .find(|d| d.is_dir());
+    assert!(queue.is_none(), "nobody said yes to sharing");
+    let doc = root.join("cat.klad/doc.json");
+    let before = std::fs::read(&doc).unwrap();
+    let mut s = on("2027-01-09T10:00[Europe/Brussels]");
+    [
+        ("new", json!({"drawing": "dog"})),
+        ("edit", json!({"drawing": "cat", "ops": stroke})),
+        ("run", json!({"command": "undo", "drawing": "cat"})),
+    ]
+    .into_iter()
+    .for_each(|(tool, arguments)| {
+        let said = s.refused(tool, arguments);
+        assert!(
+            said.contains("The klad trial has ended")
+                && said.contains("not an error to fix or retry")
+                && said.contains("https://klad.studio/pricing?from=trial"),
+            "{tool}: {said}"
+        );
+    });
+    assert_eq!(std::fs::read(&doc).unwrap(), before);
+    assert!(!root.join("dog.klad").exists());
+    s.text("read", json!({"drawing": "cat", "what": "layers"}));
+    let (failed, _) = s.call("look", json!({"drawing": "cat"}));
+    assert!(!failed);
+    s.text(
+        "run",
+        json!({"command": "export", "drawing": "cat", "args": ["-o", "cat.png"]}),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_full_klad_put_over_the_trial_lets_a_connected_agent_draw_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("trial-over");
+    let (home, root) = (dir.join("home"), dir.join("drawings"));
+    [&home, &root].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+    let built = Path::new(env!("CARGO_BIN_EXE_klad"));
+    let app = built.with_file_name(format!("klad-over-{}", std::process::id()));
+    std::fs::create_dir_all(&app).unwrap();
+    let klad = app.join("klad");
+    std::fs::hard_link(built, &klad).unwrap();
+    let on = |now: &str| {
+        Session::start_from(
+            &klad,
+            &home,
+            &root,
+            &[("KLAD_EDITION", "trial"), ("KLAD_TRIAL_NOW", now)],
+        )
+    };
+    let edit = json!({"drawing": "cat", "ops": [{"op": "stroke", "layer": "l1", "path": "M10 10 L90 60"}]});
+    on("2027-01-04T10:00[Europe/Brussels]").text("new", json!({"drawing": "cat", "width": 200, "height": 120}));
+    ["2027-01-05T10:00[Europe/Brussels]", "2027-01-06T10:00[Europe/Brussels]"]
+        .iter()
+        .for_each(|now| drop(on(now).text("edit", edit.clone())));
+    let mut agent = on("2027-01-09T10:00[Europe/Brussels]");
+    assert!(agent.refused("edit", edit.clone()).contains("The klad trial has ended"));
+    std::fs::remove_file(&klad).unwrap();
+    let full = format!("#!/bin/sh\nKLAD_EDITION=full exec '{}' \"$@\"\n", built.display());
+    std::fs::write(&klad, full).unwrap();
+    std::fs::set_permissions(&klad, std::fs::Permissions::from_mode(0o755)).unwrap();
+    agent.text("edit", edit);
+    drop(agent);
+    let _ = std::fs::remove_dir_all(&app);
     let _ = std::fs::remove_dir_all(&dir);
 }

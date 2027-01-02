@@ -99,8 +99,10 @@ impl Editor {
 
     pub(super) fn revert_drawing(&mut self) -> Result<()> {
         self.settled_for_files()?;
+        let pass = crate::trial::begin(Some(&self.scene.bundle.root))?;
         match drawings::revert(&mut self.scene.bundle, "editor")? {
             true => {
+                pass.landed();
                 self.reload()?;
                 self.say(
                     Tone::Done,

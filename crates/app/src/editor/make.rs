@@ -653,6 +653,7 @@ impl Editor {
     }
 
     pub(super) fn import_picture_at(&mut self, bytes: &[u8], name: &str, centre: Option<egui::Vec2>) -> Result<()> {
+        self.scene.may_change()?;
         let (src, w, h) = match klad_render::assets::import_image(&self.scene.bundle.root, bytes) {
             Ok(made) => made,
             Err(e) => {

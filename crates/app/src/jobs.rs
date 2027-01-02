@@ -56,6 +56,7 @@ pub enum Outcome {
     Failed(String),
     Cancelled,
     Rerun,
+    TrialEnded,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +80,7 @@ type Launched = (Arc<Mutex<Child>>, Receiver<std::io::Result<Ended>>);
 fn launch(spec: &Spec) -> std::io::Result<Launched> {
     let mut child = klad_core::process::command(&spec.exe)
         .args(&spec.args)
+        .env(klad_trial::BY, klad_trial::PERSON)
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -192,6 +194,7 @@ impl Jobs {
                     }
                     Err(e) => Outcome::Failed(format!("cannot run it again: {e}")),
                 },
+                Ok(e) if e.code == Some(klad_trial::EXIT) => Outcome::TrialEnded,
                 Ok(e) => Outcome::Failed((r.spec.failure)(&e.stdout, &e.stderr)),
             };
             events.push(event(outcome));

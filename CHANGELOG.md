@@ -1,5 +1,13 @@
 # Changelog
-## Unreleased
+## 1.0.9
+
+Drawings built from large moving layers now show in the editor as they do in the export. And klad also comes as a trial: the complete app, free for three days of drawing.
+
+### Added
+
+- A free trial of klad: the complete app for three days of drawing. A day counts only when you draw or change something on it, and work that is running is never cut off. After that klad stays open for looking and exporting, and buying it picks up where you left off.
+- `klad trial` says how far a trial is, for your agent too.
+- A trial asks whether it may share anonymous usage, such as "came back on day 2". It sends nothing without your yes, and never your drawings, files or prompts.
 
 ### Fixed
 

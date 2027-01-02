@@ -13,6 +13,7 @@ klad-brush = { path = "../brush" }
 klad-core = { path = "../core" }
 klad-mcp = { path = "../mcp" }
 klad-render = { path = "../render" }
+klad-trial = { path = "../trial" }
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "clipboard", "wayland", "x11"] }
 egui = { version = "0.37.0", features = ["experimental"] }
 egui-wgpu = "0.37.0"

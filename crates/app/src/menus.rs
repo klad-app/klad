@@ -32,13 +32,14 @@ thread_local! {
 static NATIVE: AtomicBool = AtomicBool::new(false);
 
 pub const RECENT: usize = 10;
-pub const OUTSIDE_A_DRAWING: [Cmd; 6] = [
+pub const OUTSIDE_A_DRAWING: [Cmd; 7] = [
     Cmd::NewDocument,
     Cmd::OpenDocument,
     Cmd::OpenRecent,
     Cmd::Quit,
     Cmd::ConnectAgent,
     Cmd::Welcome,
+    Cmd::GetKlad,
 ];
 
 pub fn native() -> bool {
@@ -110,7 +111,7 @@ pub fn install(_ctx: &egui::Context, _bindings: &crate::commands::Bindings, _rec
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{Picked, RECENT, push, recent_label, shown, tidy};
-    use crate::commands::{Bindings, Cmd, IN_APP_MENU, Item, Keys, MENUS, menu_label};
+    use crate::commands::{Bindings, Cmd, IN_APP_MENU, Item, Keys, MENUS, menu_label, offered};
     use egui::Key;
     use objc2::rc::Retained;
     use objc2::runtime::{ProtocolObject, Sel};
@@ -313,39 +314,42 @@ mod mac {
         bindings: &Bindings,
         recent: &[String],
     ) {
-        tidy(items, |i| !matches!(i, Item::Run(c) if IN_APP_MENU.contains(c)))
-            .into_iter()
-            .for_each(|entry| match entry {
-                Item::Line => into.addItem(&NSMenuItem::separatorItem(mtm)),
-                Item::Run(cmd) => into.addItem(&command(mtm, target, cmd, bindings)),
-                Item::Sub(title, inner) => {
-                    let sub = menu(mtm, title, Some(target));
-                    fill(mtm, &sub, inner, target, bindings, recent);
-                    into.addItem(&holding(mtm, &sub));
+        tidy(
+            items,
+            |i| !matches!(i, Item::Run(c) if IN_APP_MENU.contains(c) || !offered(*c, true)),
+        )
+        .into_iter()
+        .for_each(|entry| match entry {
+            Item::Line => into.addItem(&NSMenuItem::separatorItem(mtm)),
+            Item::Run(cmd) => into.addItem(&command(mtm, target, cmd, bindings)),
+            Item::Sub(title, inner) => {
+                let sub = menu(mtm, title, Some(target));
+                fill(mtm, &sub, inner, target, bindings, recent);
+                into.addItem(&holding(mtm, &sub));
+            }
+            Item::Recent => {
+                let sub = menu(mtm, "Open recent", Some(target));
+                let paths: Vec<PathBuf> = recent.iter().take(RECENT).map(PathBuf::from).collect();
+                paths.iter().enumerate().for_each(|(i, path)| {
+                    let entry = item(
+                        mtm,
+                        &recent_label(path),
+                        Some(sel!(kladRun:)),
+                        "",
+                        NSEventModifierFlags::empty(),
+                    );
+                    unsafe { entry.setTarget(Some(target)) };
+                    entry.setTag(RECENT_TAG + i as isize);
+                    sub.addItem(&entry);
+                });
+                if !paths.is_empty() {
+                    sub.addItem(&NSMenuItem::separatorItem(mtm));
                 }
-                Item::Recent => {
-                    let sub = menu(mtm, "Open recent", Some(target));
-                    let paths: Vec<PathBuf> = recent.iter().take(RECENT).map(PathBuf::from).collect();
-                    paths.iter().enumerate().for_each(|(i, path)| {
-                        let entry = item(
-                            mtm,
-                            &recent_label(path),
-                            Some(sel!(kladRun:)),
-                            "",
-                            NSEventModifierFlags::empty(),
-                        );
-                        unsafe { entry.setTarget(Some(target)) };
-                        entry.setTag(RECENT_TAG + i as isize);
-                        sub.addItem(&entry);
-                    });
-                    if !paths.is_empty() {
-                        sub.addItem(&NSMenuItem::separatorItem(mtm));
-                    }
-                    sub.addItem(&command(mtm, target, Cmd::OpenRecent, bindings));
-                    PATHS.with(|p| *p.borrow_mut() = paths);
-                    into.addItem(&holding(mtm, &sub));
-                }
-            });
+                sub.addItem(&command(mtm, target, Cmd::OpenRecent, bindings));
+                PATHS.with(|p| *p.borrow_mut() = paths);
+                into.addItem(&holding(mtm, &sub));
+            }
+        });
     }
 
     fn system(

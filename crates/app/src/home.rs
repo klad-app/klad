@@ -89,6 +89,7 @@ pub(crate) struct Home {
     themed: bool,
     pub(crate) update: Option<crate::updates::Release>,
     pub(crate) update_open: bool,
+    pub(crate) ended_open: bool,
     pub(crate) checking: Option<std::sync::mpsc::Receiver<updates::Checked>>,
     native_menus: bool,
     menus_built: Option<u64>,
@@ -166,6 +167,7 @@ impl Home {
             themed: false,
             update: None,
             update_open: false,
+            ended_open: false,
             checking: None,
             native_menus: false,
             menus_built: None,
@@ -182,6 +184,7 @@ impl Home {
     }
 
     pub(crate) fn begin(&mut self, ctx: &egui::Context, path: Option<&Path>) {
+        self.ended_open = crate::trial::ended();
         let Some(path) = path else {
             self.start = Some(Start::new(&self.settings, Section::New));
             if !self.settings.welcomed {
@@ -476,6 +479,10 @@ impl Home {
                     }
                     path
                 }
+                (Picked::Run(Cmd::GetKlad), None) => {
+                    ctx.open_url(egui::OpenUrl::new_tab(crate::trial::buying(klad_trial::Place::Help)));
+                    path
+                }
                 (Picked::Run(Cmd::Quit), None) => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     path
@@ -599,7 +606,9 @@ impl Home {
                             .horizontal(|ui| {
                                 ui.heading("Drawings");
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.button("Back to this drawing").clicked()
+                                    let back = ui.button("Back to this drawing").clicked();
+                                    crate::trial::parts(ui);
+                                    back
                                 })
                                 .inner
                             })
@@ -631,6 +640,7 @@ impl Home {
                 if since < crate::welcome::SHOWN {
                     ctx.request_repaint();
                 }
+                crate::trial::ask(ui, WIDTH);
                 let page = egui::Frame::central_panel(ui.style()).fill(theme::BG);
                 egui::CentralPanel::default().frame(page).show(ui, |ui| {
                     ui.multiply_opacity(crate::welcome::ease(since / crate::welcome::SHOWN));
@@ -657,6 +667,7 @@ impl Home {
                                 );
                                 ui.label(RichText::new(env!("CARGO_PKG_VERSION")).color(theme::WEAK))
                                     .hint(format!("version {}", crate::VERSION));
+                                crate::trial::line_at_the_right(ui);
                             });
                             if let Some(release) = &self.update
                                 && updates::notice(ui, release)
@@ -714,7 +725,17 @@ impl Home {
                 (None, None) => {}
             }
         }
+        if crate::trial::take_refused() {
+            self.ended_open = true;
+            if let Some(start) = self.start.as_mut() {
+                start.error.take_if(|e| crate::trial::told_by(e));
+            }
+        }
+        if self.ended_open && welcomed.is_none() {
+            self.ended_open = crate::trial::window(&ctx);
+        }
         if self.update_open
+            && !self.ended_open
             && welcomed.is_none()
             && let Some(release) = self.update.as_ref()
         {

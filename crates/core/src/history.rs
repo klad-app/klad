@@ -4,7 +4,7 @@ use crate::migrate::migrate;
 use crate::patch::{Patch, diff};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -195,6 +195,43 @@ pub fn peek(bundle: &Bundle, stack: Stack) -> Result<Option<(Entry, Option<Patch
         None
     };
     Ok(Some((entry, patch)))
+}
+
+fn touched(entry: &Entry, patch: &Patch, doc: &Document) -> BTreeSet<String> {
+    let cels = entry
+        .files
+        .iter()
+        .filter_map(|f| f.strip_prefix("strokes/")?.strip_suffix(".strokes")?.rsplit('/').next())
+        .map(str::to_string);
+    patch.ids(doc).into_iter().chain(cels).collect()
+}
+
+pub fn reworked(root: &Path, person: &str, agent: &str) -> Result<bool> {
+    let bundle = Bundle::open(root)?;
+    let steps = seqs(&bundle, Stack::Undo)?;
+    let newest = steps
+        .first()
+        .map(|seq| read_entry(&bundle, Stack::Undo, *seq))
+        .transpose()?;
+    let Some(newest) = newest.filter(|e| e.author == person && e.patch) else {
+        return Ok(false);
+    };
+    let mut doc = bundle.doc.clone();
+    let patch = read_patch(&entry_dir(&bundle, Stack::Undo, newest.seq))?;
+    let changed = touched(&newest, &patch, &doc);
+    patch.apply_in_place(&mut doc)?;
+    for seq in steps.into_iter().skip(1) {
+        let entry = read_entry(&bundle, Stack::Undo, seq)?;
+        if !entry.patch {
+            break;
+        }
+        let patch = read_patch(&entry_dir(&bundle, Stack::Undo, seq))?;
+        if entry.author == agent && !touched(&entry, &patch, &doc).is_disjoint(&changed) {
+            return Ok(true);
+        }
+        patch.apply_in_place(&mut doc)?;
+    }
+    Ok(false)
 }
 
 pub fn step(bundle: &mut Bundle, stack: Stack) -> Result<Option<Entry>> {
@@ -433,5 +470,41 @@ mod tests {
                 ms(t)
             );
         });
+    }
+
+    #[test]
+    fn a_person_reworks_only_what_the_agent_made() {
+        let dir = std::env::temp_dir().join(format!("draw-history-reworked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("a.klad");
+        let mut bundle = Bundle::blank(&root, &crate::bundle::Blank::default(), "cli").unwrap();
+        let mut run = |author: &str, lines: &str| {
+            bundle.apply_as(&parse_lines(lines).unwrap(), author).unwrap();
+            reworked(&root, "editor", "cli").unwrap()
+        };
+        let stroke = |layer: &str| format!(r#"{{"op":"stroke","layer":"{layer}","path":"M1 1 L9 9"}}"#);
+        assert!(!run("editor", &stroke("l1")), "alone on the canvas");
+        assert!(
+            !run(
+                "cli",
+                r#"{"op":"add","layer":{"id":"l50","kind":"vector","name":"shapes","cels":[{"frame":0,"nodes":[{"id":"n50","type":"rect","x":1,"y":1,"w":5,"h":5}]}]}}"#
+            ),
+            "the agent's own edit"
+        );
+        assert!(!run("editor", &stroke("l1")), "on a drawing of their own");
+        assert!(
+            !run(
+                "editor",
+                r#"{"op":"add","node":{"id":"n51","type":"rect","x":9,"y":9,"w":5,"h":5},"in":"l50"}"#
+            ),
+            "a new shape beside the agent's"
+        );
+        assert!(!run("editor", r#"{"op":"set","id":"n51","opacity":0.5}"#));
+        assert!(run("editor", r#"{"op":"set","id":"n50","opacity":0.5}"#));
+        assert!(run("editor", r#"{"op":"set","id":"l50","opacity":0.5}"#));
+        assert!(run("editor", r#"{"op":"rm","id":"n50"}"#));
+        assert!(!run("cli", &stroke("l1")));
+        assert!(run("editor", &stroke("l1")), "over the agent's stroke");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

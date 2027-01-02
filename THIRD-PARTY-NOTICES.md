@@ -5446,11 +5446,11 @@ THE SOFTWARE.
 ### MIT License
 
 Used by:
-- zbus 5.19.0 (https://github.com/z-galaxy/zbus/)
-- zbus_macros 5.19.0 (https://github.com/z-galaxy/zbus/)
+- zbus 5.19.3 (https://github.com/z-galaxy/zbus/)
+- zbus_macros 5.19.3 (https://github.com/z-galaxy/zbus/)
 - zbus_names 4.3.5 (https://github.com/z-galaxy/zbus/)
 - zbus_xml 5.2.1 (https://github.com/z-galaxy/zbus/)
-- zvariant 5.15.1 (https://github.com/z-galaxy/zbus/)
+- zvariant 5.15.3 (https://github.com/z-galaxy/zbus/)
 - zvariant_derive 5.15.1 (https://github.com/z-galaxy/zbus/)
 
 ```text
@@ -7167,7 +7167,7 @@ Used by:
 - zbus-lockstep-macros 0.5.2 (https://github.com/luukvanderduim/zbus-lockstep)
 - zbus-lockstep 0.5.2 (https://github.com/luukvanderduim/zbus-lockstep)
 - zmij 1.0.23 (https://github.com/dtolnay/zmij)
-- zvariant_utils 4.2.0 (https://github.com/z-galaxy/zbus/)
+- zvariant_utils 4.2.2 (https://github.com/z-galaxy/zbus/)
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -7411,6 +7411,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 Used by:
 - aho-corasick 1.1.5 (https://github.com/BurntSushi/aho-corasick)
 - byteorder-lite 0.1.0 (https://github.com/image-rs/byteorder-lite)
+- jiff-core 1.1.1 (https://github.com/BurntSushi/jiff)
+- jiff-tzdb-platform 1.0.0 (https://github.com/BurntSushi/jiff)
+- jiff-tzdb 1.0.0 (https://github.com/BurntSushi/jiff)
+- jiff 1.1.1 (https://github.com/BurntSushi/jiff)
 - memchr 2.8.3 (https://github.com/BurntSushi/memchr)
 - walkdir 2.5.0 (https://github.com/BurntSushi/walkdir)
 

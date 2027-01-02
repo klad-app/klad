@@ -170,7 +170,9 @@ impl Editor {
                 if klad_core::brushes::library(&id).is_some() {
                     bail!("{id} is a library brush; pick another name");
                 }
+                let pass = crate::trial::begin(Some(&self.scene.bundle.root))?;
                 self.scene.bundle.embed_brush(&id, &def)?;
+                pass.landed();
             }
         }
         self.embedded.insert(id.clone(), def.clone());

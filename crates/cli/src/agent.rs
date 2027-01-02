@@ -818,6 +818,7 @@ fn apply_steps(path: &Path, text: &str, steps: &Steps, out: &Output) -> Result<(
                 })?;
                 added.extend(applied.added);
                 done += 1;
+                crate::trial::landed();
                 if at < last {
                     wait(steps.delay_ms);
                 }

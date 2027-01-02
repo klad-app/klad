@@ -105,6 +105,7 @@ This reference is licensed under the MIT License (`LICENSE-MIT`), unlike klad it
 - [`klad samples`](#klad-samples): List the sample drawings that come with klad, or copy one to draw on
 - [`klad report`](#klad-report): Print a problem report to paste into an issue: version, system and the last lines of klad's log
 - [`klad updates`](#klad-updates): Check now whether a newer klad is out (the editor also checks once a day by itself)
+- [`klad trial`](#klad-trial): How far the free trial is: days used and days left
 - [`klad bench`](#klad-bench): Measure stroke storage, brush speed, replay, cache and compositing
 - [`klad open`](#klad-open): Open the editor, on a bundle or on the start window (new, open, recent)
 - [`klad mcp`](#klad-mcp): Serve klad to agent apps such as Claude Desktop and Codex (MCP), or connect klad to one
@@ -5079,6 +5080,24 @@ Check now whether a newer klad is out, on klad's releases page (the editor also 
 Usage: klad updates
 
 Options:
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## klad trial
+
+```text
+How far the free trial is: the edition of this klad (trial or full), the days used and the days left. A day counts only when something is drawn or changed on it; looking, rendering and exporting are free, and stay free after the trial. The full klad has no trial.
+
+  klad trial
+  klad trial --json
+
+Usage: klad trial [OPTIONS]
+
+Options:
+      --json
+          Print {edition, days, used, left, ended, url}
+
   -h, --help
           Print help (see a summary with '-h')
 ```

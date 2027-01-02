@@ -255,6 +255,7 @@ impl Editor {
     }
 
     pub(super) fn paste(&mut self) -> Result<()> {
+        self.scene.may_change()?;
         if let Some(shapes) = self.shape_clip.clone() {
             return self.paste_shapes(shapes);
         }

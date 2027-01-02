@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-out="${1:-$root/dist}"
+export KLAD_EDITION="${KLAD_EDITION:-full}"
+base="$(bash "$root/packaging/edition.sh" "$KLAD_EDITION")"
+dist="${1:-$root/dist}"
+out="$dist"
+[ "$KLAD_EDITION" = full ] || out="$dist/$KLAD_EDITION"
 targets="${KLAD_MAC_TARGETS:-aarch64-apple-darwin x86_64-apple-darwin}"
 MACOSX_DEPLOYMENT_TARGET="$(grep -A1 LSMinimumSystemVersion "$root/packaging/macos/Info.plist" | sed -n 's/.*<string>\(.*\)<\/string>.*/\1/p')"
 export MACOSX_DEPLOYMENT_TARGET
@@ -12,6 +16,15 @@ KLAD_SITE="${KLAD_SITE:-https://klad.studio}"
 KLAD_SITE="${KLAD_SITE%/}"
 export KLAD_SITE
 feed="$KLAD_SITE/api/appcast/${version%%.*}"
+samples_from="${KLAD:-}"
+if [ "$KLAD_EDITION" = trial ]; then
+  feed="$KLAD_SITE/api/appcast/trial/${version%%.*}"
+  if [ -z "$samples_from" ]; then
+    samples_from="$dist/klad.app/Contents/MacOS/klad"
+    [ -x "$samples_from" ] && [ "$("$samples_from" --version)" = "klad $version ($build)" ] ||
+      { echo "error: the full app of this commit makes the trial's samples: run just app first" >&2; exit 1; }
+  fi
+fi
 key_file="$root/packaging/macos/sparkle-key.txt"
 [ -s "$key_file" ] || { echo "error: packaging/macos/sparkle-key.txt is missing: run just update-key once on this Mac, then commit the file" >&2; exit 1; }
 sparkle_key="$(tr -d '[:space:]' <"$key_file")"
@@ -45,6 +58,7 @@ for exe in klad klad-editor; do
     cp "${inputs[0]}" "$app/Contents/MacOS/$exe"
   fi
 done
+bash "$root/packaging/edition.sh" "$KLAD_EDITION" "$app/Contents/MacOS/klad" >/dev/null
 sed -e "s/@VERSION@/$version/g" -e "s|@FEED@|$feed|" -e "s|@SPARKLE_KEY@|$sparkle_key|" "$root/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
 mkdir -p "$app/Contents/Frameworks"
 ditto "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
@@ -60,13 +74,13 @@ mkdir -p "$app/Contents/Resources/skill/hands"
 cp "$root/docs/skill/hands/SKILL.md" "$app/Contents/Resources/skill/hands/"
 mkdir -p "$app/Contents/Resources/skill/pixel"
 cp "$root/docs/skill/pixel/SKILL.md" "$app/Contents/Resources/skill/pixel/"
-bash "$root/packaging/samples.sh" "${KLAD:-$app/Contents/MacOS/klad}" "$app/Contents/Resources/samples" >/dev/null
+bash "$root/packaging/samples.sh" "${samples_from:-$app/Contents/MacOS/klad}" "$app/Contents/Resources/samples" >/dev/null
 signer="$root/packaging/macos/sign.sh"
 identity=""
 [ "${KLAD_SIGN:-1}" = "1" ] && identity="$(bash "$signer" identity || true)"
 if [ -n "$identity" ]; then
   CODESIGN_IDENTITY="$identity" bash "$signer" app "$app"
-  archive="$out/klad-$version-macos.zip"
+  archive="$dist/$base-$version-macos.zip"
   rm -f "$archive"
   ditto -c -k --keepParent "$app" "$archive"
   echo "$archive"
@@ -76,7 +90,7 @@ else
 fi
 echo "$app"
 if [ "${KLAD_DMG:-1}" = "1" ]; then
-  name="klad ${version%.*}"
+  name="${base/-/ } ${version%.*}"
   stage="$(mktemp -d)"
   cp -R "$app" "$stage/"
   ln -s /Applications "$stage/Applications"
@@ -84,8 +98,8 @@ if [ "${KLAD_DMG:-1}" = "1" ]; then
   tiffutil -cathidpicheck "$root/packaging/macos/background.png" "$root/packaging/macos/background@2x.png" -out "$stage/.background/background.tiff" >/dev/null 2>&1 \
     || cp "$root/packaging/macos/background.png" "$stage/.background/background.tiff"
   cp "$root/packaging/icon/klad.icns" "$stage/.VolumeIcon.icns"
-  dmg="$out/klad-$version-macos.dmg"
-  work="$out/klad-$version-work.dmg"
+  dmg="$dist/$base-$version-macos.dmg"
+  work="$dist/$base-$version-work.dmg"
   rm -f "$dmg" "$work"
   hdiutil create -volname "$name" -srcfolder "$stage" -ov -fs HFS+ -format UDRW "$work" >/dev/null
   rm -rf "$stage"
@@ -124,5 +138,5 @@ APPLESCRIPT
 fi
 if [ -n "$identity" ]; then
   echo
-  shasum -a 256 "$out"/klad-"$version"-macos.*
+  shasum -a 256 "$dist/$base-$version"-macos.*
 fi

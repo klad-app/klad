@@ -111,6 +111,8 @@ pub(crate) struct Welcome {
     hello: Option<Hello>,
     still: bool,
     heights: [f32; 3],
+    pub share: bool,
+    share_height: f32,
 }
 
 struct Layer {
@@ -381,6 +383,8 @@ impl Welcome {
             hello: None,
             still: !cfg!(test) && reduce_motion(),
             heights: [FRAME.y, 2.0 * FRAME.y / 3.0, FRAME.y / 2.0],
+            share: crate::trial::asks() && crate::trial::ticked(),
+            share_height: 0.0,
         }
     }
 
@@ -438,6 +442,13 @@ impl Welcome {
         let act = self.screen(ui, columns, now).or_else(|| self.keys(ui));
         if self.animating(now) || self.bobbing(ui) {
             ctx.request_repaint();
+        }
+        if self.step == Step::Hello {
+            match act {
+                Some(Act::To(_)) if crate::trial::asks() => drop(crate::trial::choose(self.share)),
+                Some(Act::End(_)) => crate::trial::skipped(),
+                _ => {}
+            }
         }
         match act {
             Some(Act::To(step)) => {
@@ -543,7 +554,33 @@ impl Welcome {
                 Step::Steps => self.side(ui, right, |_, ui, width| steps(ui, width)),
             }
         });
+        if self.step == Step::Hello && crate::trial::asks() {
+            self.sharing(ui, columns, now);
+        }
         self.actions(ui, columns.actions(), now)
+    }
+
+    fn sharing(&mut self, ui: &mut egui::Ui, columns: Columns, now: f64) {
+        let shown = self.fade(now, STAGGER * 3.0);
+        let bottom = columns.actions().top() - theme::space::LG;
+        let width = READING.min(columns.left.width());
+        let place = Rect::from_min_size(
+            pos2(columns.left.left(), bottom - self.share_height),
+            vec2(width, self.share_height),
+        );
+        let used = ui.scope_builder(
+            UiBuilder::new().max_rect(place).layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.multiply_opacity(if self.share_height > 0.0 { shown } else { 0.0 });
+                ui.set_max_width(width);
+                crate::trial::share_box(ui, &mut self.share);
+            },
+        );
+        let height = used.response.rect.height();
+        if (height - self.share_height).abs() > 0.5 {
+            self.share_height = height;
+            ui.ctx().request_repaint();
+        }
     }
 
     fn title(words: &str) -> RichText {

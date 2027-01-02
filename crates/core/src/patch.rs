@@ -226,6 +226,41 @@ fn node(out: &mut Out, at: &str, a: &Node, b: &Node) -> Result<()> {
     )
 }
 
+fn node_at<'a>(nodes: &'a [Node], path: &[usize]) -> Option<&'a Node> {
+    let (first, rest) = path.split_first()?;
+    let node = nodes.get(*first)?;
+    match rest.is_empty() {
+        true => Some(node),
+        false => node_at(node.children(), rest),
+    }
+}
+
+fn id_at(doc: &Document, at: &str) -> Option<String> {
+    let parts: Vec<&str> = at.split('/').skip(1).collect();
+    let steps: Vec<(&str, usize)> = parts
+        .chunks(2)
+        .map(|pair| Some((*pair.first()?, pair.get(1)?.parse().ok()?)))
+        .collect::<Option<_>>()?;
+    let split = steps.iter().position(|(k, _)| *k == "cels").unwrap_or(steps.len());
+    let (groups, inner) = steps.split_at(split);
+    let mut layer = doc.layers.get(groups.first()?.1)?;
+    for (_, i) in groups.iter().skip(1) {
+        let LayerContent::Group { children } = &layer.content else {
+            return None;
+        };
+        layer = children.get(*i)?;
+    }
+    let Some(((_, cel), nodes)) = inner.split_first() else {
+        return Some(layer.id.clone());
+    };
+    let cel = layer.cels().get(*cel)?;
+    if nodes.is_empty() {
+        return Some(cel.id.clone());
+    }
+    let path: Vec<usize> = nodes.iter().map(|(_, i)| *i).collect();
+    node_at(&cel.nodes, &path).map(|n| n.id.clone())
+}
+
 pub fn diff(from: &Document, to: &Document) -> Result<Patch> {
     let mut out = Vec::new();
     shell(&mut out, "", to_map(&doc_shell(from))?, to_map(&doc_shell(to))?);
@@ -421,6 +456,31 @@ impl Patch {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn ids(&self, doc: &Document) -> std::collections::BTreeSet<String> {
+        fn inside(value: &Value, out: &mut std::collections::BTreeSet<String>) {
+            match value {
+                Value::Object(map) => {
+                    out.extend(map.get("id").and_then(Value::as_str).map(str::to_string));
+                    LIST_KEYS
+                        .iter()
+                        .filter_map(|k| map.get(*k))
+                        .for_each(|v| inside(v, out));
+                }
+                Value::Array(items) => items.iter().for_each(|v| inside(v, out)),
+                _ => {}
+            }
+        }
+        self.0
+            .iter()
+            .fold(std::collections::BTreeSet::new(), |mut out, change| {
+                match change.index {
+                    Some(_) => [&change.old, &change.new].into_iter().for_each(|v| inside(v, &mut out)),
+                    None => out.extend(id_at(doc, &change.at)),
+                }
+                out
+            })
     }
 
     pub fn reversed(&self) -> Self {
